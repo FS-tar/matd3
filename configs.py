@@ -1,0 +1,98 @@
+import argparse
+import math
+import torch
+
+device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
+
+
+def get_config():
+    parser = argparse.ArgumentParser("reinforcement learning experiments for multi-agent environments")
+    _get_train_config(parser)
+    _get_env_config(parser)
+    _get_reward_config(parser)
+    _get_algorithm_config(parser)
+    return parser
+
+
+def _get_train_config(parser: argparse.ArgumentParser):
+    group = parser.add_argument_group("train parameters")
+    group.add_argument("--max_train_steps", type=int, default=int(5e6),
+                       help=" Maximum number of training episodes")
+    group.add_argument("--episode_limit", type=int, default=150, help="Maximum number of steps per episode")
+    group.add_argument("--evaluate_freq", type=int, default=int(2e4),
+                       help="Evaluate the policy every 'evaluate_freq' steps")
+    group.add_argument("--evaluate_nums", type=int, default=50, help="Evaluate times")
+    group.add_argument("--train_freq", type=int, default=1, help="Evaluate every '~' steps")
+    group.add_argument("--save_model_freq", type=int, default=int(5e5)
+                       , help="save model every '~' steps")
+    group.add_argument("--load_old_model", type=bool, default=False, help="whether load trained model")
+    group.add_argument("--load_path", type=str, help="whether load trained 6model",
+                       default="model/coverage/MADDPG_1231_094415/Episode_0.01k_1231_094424")
+
+
+def _get_env_config(parser: argparse.ArgumentParser):
+    group = parser.add_argument_group("env parameters")
+    group.add_argument("--env_name", type=str, default="coverage", help="environment name")
+    group.add_argument("--scenario_name", type=str, default="coverage_0", help="scenario name")
+    group.add_argument("--env_range", type=int, default=1, help="environment range")
+
+    # agent
+    group.add_argument("--agent_num", type=int, default=4, help="number of agents")
+    group.add_argument("--r_cover", type=float, default=0.2, help="coverage radius")
+    group.add_argument("--r_comm", type=float, default=0.4, help="communication radius")
+    group.add_argument("--angle_cover", type=float, default=120, help="agent coverage angle")
+    group.add_argument("--max_speed", type=float, default=0.5, help="maximum linear speed")
+    group.add_argument("--min_speed", type=float, default=0.1, help="minimum linear speed")
+    group.add_argument("--max_angle_speed", type=float, default=0.5 * math.pi, help="maximum angular speed")
+    group.add_argument("--observation_type", type=int, default=1,
+                       help="1: Voronoi-based observation; 2: traditional stacked observation")
+
+    # obstacle parameters
+    group.add_argument("--obstacle_num", type=int, default=6, help="number of obstacle")
+    group.add_argument("--obstacle_size_small", type=float, default=0.05, help="obstacle size of small")
+    group.add_argument("--obstacle_size_large", type=float, default=0.1, help="obstacle size of large")
+    group.add_argument("--transmittance", type=float, default=0.0, help="obstacle transmittance,"
+                                                                         "在这里设置是对所有障碍物统一进行设置")
+    group.add_argument("--collision_flag", type=bool, default=False, help="碰撞之后覆盖的点不计算在内")
+
+    # poi target parameters
+    group.add_argument("--poi_num", type=int, default=20, help="number of pois")
+    group.add_argument("--poi_m_energy", type=int, default=3, help="poi max energy")
+
+    # CBF
+    group.add_argument("--safe_control", type=bool, default=False, help="adopt the CBF")
+    group.add_argument("--border_CBF", type=bool, default=False, help="adopt the CBF")
+
+
+def _get_reward_config(parser: argparse.ArgumentParser):
+    group = parser.add_argument_group("reward parameters")
+    group.add_argument("--rew_cover", type=int, default=50, help="单位覆盖奖励")
+    group.add_argument("--rew_done", type=int, default=500, help="全部覆盖的一次性奖励")
+    group.add_argument("--rew_collision", type=int, default=-30, help="碰撞惩罚")
+    group.add_argument("--rew_out", type=int, default=-100, help="出界惩罚")
+
+
+def _get_algorithm_config(parser: argparse.ArgumentParser):
+    group = parser.add_argument_group("algorithm parameters")
+    group.add_argument("--algorithm", type=str, default="MATD3", help="MADDPG or MATD3")
+    group.add_argument("--device", default=device, help="torch device")
+    group.add_argument("--max_action", type=float, default=1.0, help="Max action")
+    group.add_argument("--buffer_size", type=int, default=int(1e6), help="The capacity of the replay buffer")
+    group.add_argument("--batch_size", type=int, default=1024, help="Batch size")
+    group.add_argument("--hidden_dim", type=int, default=128,
+                       help="The number of neurons in hidden layers of the neural network")
+    group.add_argument("--noise_std_init", type=float, default=0.2, help="The std of Gaussian noise for exploration")
+    group.add_argument("--noise_std_min", type=float, default=0.05, help="The std of Gaussian noise for exploration")
+    group.add_argument("--noise_decay_steps", type=float, default=5e6,
+                       help="How many steps before the noise_std decays to the minimum")
+    group.add_argument("--use_noise_decay", type=bool, default=True, help="Whether to decay the noise_std")
+    group.add_argument("--lr_a", type=float, default=5e-4, help="Learning rate of actor")
+    group.add_argument("--lr_c", type=float, default=5e-4, help="Learning rate of critic")
+    group.add_argument("--gamma", type=float, default=0.95, help="Discount factor")
+    group.add_argument("--tau", type=float, default=0.01, help="Softly update the target network")
+    group.add_argument("--use_orthogonal_init", type=bool, default=True, help="Orthogonal initialization")
+    group.add_argument("--use_grad_clip", type=bool, default=True, help="Gradient clip")
+    # --------------------------------------MATD3--------------------------------------------------------------------
+    group.add_argument("--policy_noise", type=float, default=0.2, help="Target policy smoothing")
+    group.add_argument("--noise_clip", type=float, default=0.2, help="Clip noise")
+    group.add_argument("--policy_update_freq", type=int, default=2, help="The frequency of policy updates")

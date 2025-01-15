@@ -1,0 +1,282 @@
+import math
+import numpy as np
+import sympy as sp
+
+
+def normalize_angle(angle):
+    """Normalize an angle in degree to :math:`[0, 360)`."""
+    return (angle + 180) % 360.0 - 180.0
+
+
+# environment
+def angle_diff(angle1, angle2):
+    """Calculate the difference between two angles."""
+    return abs(normalize_angle(angle1 - angle2))
+
+
+# coverage_0
+def angle_sub(angle1, angle2):
+    return ((angle1 - angle2) + 180.0) % 360.0 - 180.0
+
+
+def find_circle_intersections(x1, y1, r1, x2, y2, r2):
+    """
+    求两个圆的交点坐标，圆1：圆心(x1,y1),半径r1；圆1：圆心(x2,y2),半径r2
+    """
+    # 定义变量
+    x, y = sp.symbols('x y')
+
+    # 定义两个圆的方程
+    eq1 = (x - x1) ** 2 + (y - y1) ** 2 - r1 ** 2
+    eq2 = (x - x2) ** 2 + (y - y2) ** 2 - r2 ** 2
+
+    # 求解方程组
+    solutions = sp.solve((eq1 - eq2, eq1), (x, y))
+
+    # 检查是否有实数解，并返回交点坐标
+    real_solutions = []
+    for sol in solutions:
+        if sol[0].is_real and sol[1].is_real:
+            real_solutions.append((sol[0].evalf(), sol[1].evalf()))
+
+    return real_solutions
+
+
+def eva_cost(R_pos, head_angle, T_pos):
+    head_angle = np.radians(head_angle)
+    # 计算RR_向量与向量RT之间的夹角
+    RR_ = np.array([math.cos(head_angle), math.sin(head_angle)])
+    RT = T_pos - R_pos
+    d_RT = np.linalg.norm(RT)
+    cos_ = np.dot(RR_, RT) / d_RT
+    theta = np.arccos(cos_)
+    s = (18 * theta / math.pi - 6)
+    angle_cost = s / (1 + abs(s)) + 1
+    return angle_cost / 4 + d_RT
+
+
+def cross_product(vector1, vector2):
+    """
+    求两个向量的叉乘
+    """
+    return vector1[0] * vector2[1] - vector1[1] * vector2[0]
+
+
+def time_cost(agent, poi, obstacle):
+    """
+    根据论文中的时间优先相关公式计算智能体到目标点的最短距离
+    如果有障碍物存在，计算智能体和目标点的连线上是否有障碍物，若有则排序时排后面，这里处理的方法是加上一个较大值1
+    """
+    theta = np.radians(agent.state.p_angle)
+    RR_ = np.array([math.cos(theta), math.sin(theta)])
+    RT = poi.state.p_pos - agent.state.p_pos
+    v_min, w_max = agent.min_speed, agent.max_angle_speed
+    r = v_min / w_max
+    delta = np.arccos((RR_[0] * RT[0] - RR_[1] * RT[1]) / (np.linalg.norm(RR_) * np.linalg.norm(RT)))
+    center1 = np.array([r * math.sin(theta), -r * math.cos(theta)]) + agent.state.p_pos
+    center2 = np.array([-r * math.sin(theta), r * math.cos(theta)]) + agent.state.p_pos
+
+    def time2target(O1, O2):
+        dis2o1 = np.linalg.norm(O1 - poi.state.p_pos)
+        OR = agent.state.p_pos - O1
+        alpha = 0
+        if dis2o1 > r:  # 最短路径为RS
+            dis_BT = math.sqrt(dis2o1 ** 2 - r ** 2)
+            gamma = math.atan(dis_BT / r)
+            OT = poi.state.p_pos - O1
+            if dis_BT > 0:
+                alpha = math.acos((OR[0] * OT[0] - OR[1] * OT[1]) / (np.linalg.norm(OT) * np.linalg.norm(OR)))
+                if delta < 0.5 * math.pi:
+                    alpha = 2 * math.pi - alpha
+            beta = 2 * math.pi - alpha - gamma
+            return beta / w_max + dis_BT / v_min
+        else:
+            sols = find_circle_intersections(O2[0], O2[1], 2 * r, poi.state.p_pos[0], poi.state.p_pos[1], r)
+            O3 = None
+            for sol in sols:
+                O_lr = sol - O1
+                if cross_product(OR, O_lr) > 0:
+                    O3 = sol
+            pos_B = np.array((O3 + O1) / 2, dtype=np.float64)
+            alpha = 2 * math.asin(np.linalg.norm(pos_B - agent.state.p_pos) / (2 * r))
+            beta = 2 * math.pi - 2 * np.arcsin((np.linalg.norm(pos_B - poi.state.p_pos)) / (2 * r))
+            return (alpha + beta) / w_max
+
+    cost3 = 0
+    for obst in obstacle:
+        dis_line, _ = point_to_line_distance(agent.state.p_pos, poi.state.p_pos, obst.state.p_pos)
+        if np.linalg.norm(agent.state.p_pos - obst.state.p_pos) <= np.linalg.norm(RT) and dis_line <= obst.size:
+            cost3 = 1
+
+    if cross_product(RR_, RT):
+        return time2target(center1, center2) + cost3
+    else:
+        return time2target(center2, center1) + cost3
+
+
+def polar2cartesian(rho, phi):
+    r"""Convert polar coordinates to cartesian coordinates **in degrees**, element-wise.
+
+    .. math::
+        \operatorname{polar2cartesian} ( \rho, \phi ) = \left( \rho \cos_{\text{deg}} ( \phi ), \rho \sin_{\text{deg}} ( \phi ) \right)
+    """  # pylint: disable=line-too-long
+
+    phi_rad = np.deg2rad(phi)
+    return rho * np.array([np.cos(phi_rad), np.sin(phi_rad)])
+
+
+def arctan2_deg(y, x):
+    r"""Element-wise arc tangent of y/x **in degrees**.
+
+    .. math::
+        \operatorname{arctan2}_{\text{deg}} ( y, x ) = \frac{180}{\pi} \arctan \left( \frac{y}{x} \right)
+    """
+
+    return np.rad2deg(np.arctan2(y, x))
+
+
+def arcsin_deg(x):
+    r"""Trigonometric inverse sine **in degrees**, element-wise.
+
+    .. math::
+        \arcsin_{\text{deg}} ( x ) = \frac{180}{\pi} \arcsin ( x )
+    """
+
+    return np.rad2deg(np.arcsin(x))
+
+
+# CoverageWorld
+def point_to_line_distance(A, B, C):
+    x1, y1 = A
+    x2, y2 = B
+    x3, y3 = C
+
+    # 计算AB向量
+    AB = B - A
+    # 计算AC向量
+    AC = C - A
+
+    # 计算AC在AB上的投影点D
+    projection_length = np.dot(AC, AB) / np.dot(AB, AB)
+    D = A + projection_length * AB
+
+    # 计算C到D的距离
+    distance = np.linalg.norm(C - D)
+
+    # 判断投影点是否在AB线段上
+    in_plag = min(x1, x2) <= x3 <= max(x1, x2) and min(y1, y2) <= y3 <= max(y1, y2)
+
+    return distance, in_plag
+
+
+class Vector2D:  # pylint: disable=missing-function-docstring
+    """2D Vector."""
+
+    def __init__(self, vector=None, norm=None, angle=None, origin=None):
+        self.origin = origin
+        self._vector = None
+        self._angle = None
+        self._norm = None
+        if vector is not None and norm is None and angle is None:
+            self.vector = np.asarray(vector, dtype=np.float64)
+        elif vector is None and norm is not None and angle is not None:
+            self.angle = angle
+            self.norm = norm
+        else:
+            raise ValueError
+
+    @property
+    def vector(self):
+        if self._vector is None:
+            self._vector = polar2cartesian(self._norm, self._angle)
+        return self._vector
+
+    @vector.setter
+    def vector(self, value):
+        self._vector = np.asarray(value, dtype=np.float64)
+        self._norm = None
+        self._angle = None
+
+    @property
+    def x(self):
+        return self.vector[0]
+
+    @property
+    def y(self):
+        return self.vector[-1]
+
+    @property
+    def endpoint(self):
+        return self.origin + self.vector
+
+    @endpoint.setter
+    def endpoint(self, value):
+        endpoint = np.asarray(value, dtype=np.float64)
+        self.vector = endpoint - self.origin
+
+    @property
+    def angle(self):
+        if self._angle is None:
+            self._angle = arctan2_deg(self._vector[-1], self._vector[0])
+        return self._angle
+
+    @angle.setter
+    def angle(self, value):
+        self._angle = normalize_angle(float(value))
+        self._vector = None
+
+    @property
+    def norm(self):
+        if self._norm is None:
+            self._norm = np.linalg.norm(self._vector)
+        return self._norm
+
+    @norm.setter
+    def norm(self, value):
+        angle = self.angle
+        self._norm = abs(float(value))
+        self._vector = None
+        if value < 0.0:
+            self.angle = angle + 180.0
+
+    def copy(self):
+        return Vector2D(vector=self.vector.copy(), origin=self.origin)
+
+    def __eq__(self, other):
+        assert isinstance(other, Vector2D)
+
+        return self.angle == other.angle
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __imul__(self, other):
+        self.norm = self.norm * other
+
+    def __add__(self, other):
+        assert isinstance(other, Vector2D)
+
+        return Vector2D(vector=self.vector + other.vector, origin=self.origin)
+
+    def __sub__(self, other):
+        assert isinstance(other, Vector2D)
+
+        return Vector2D(vector=self.vector - other.vector, origin=self.origin)
+
+    def __mul__(self, other):
+        return Vector2D(norm=self.norm * other, angle=self.angle, origin=self.origin)
+
+    def __rmul__(self, other):
+        return self * other
+
+    def __div__(self, other):
+        return Vector2D(norm=self.norm / other, angle=self.angle, origin=self.origin)
+
+    def __pos__(self):
+        return self
+
+    def __neg__(self):
+        return Vector2D(vector=-self.vector, origin=self.origin)
+
+    def __array__(self):
+        return self.vector.copy()
