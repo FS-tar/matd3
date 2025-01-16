@@ -1,7 +1,7 @@
 import math
 import operator
 import numpy as np
-from envs.coverage.utils import point_to_line_distance as ptld, eva_cost, time_cost
+from envs.coverage.utils import point_to_line_distance as ptld, safe_cost
 from envs.coverage.utils import angle_diff, Vector2D, arcsin_deg, normalize_angle
 from envs.coverage.core import World
 
@@ -47,8 +47,8 @@ class CoverageWorld(World):
                 dist = np.linalg.norm(ag.state.p_pos - obst.state.p_pos)
                 if dist < (ag.size + obst.size):
                     self.collision = True
-                    # ag.alive = False
-                    # ag.color = [1.0, 0.0, 0.0]
+                    ag.alive = False
+                    ag.color = [1.0, 0.0, 0.0]
                     # print("obst col")
                     break
 
@@ -64,10 +64,10 @@ class CoverageWorld(World):
                 dist = np.linalg.norm(ag.state.p_pos - ag2.state.p_pos)
                 if dist < 2 * ag.size:
                     self.collision = True
-                    # ag.alive = False
-                    # ag.color = [1.0, 0.0, 0.0]
-                    # ag2.alive = False
-                    # ag2.color = [1.0, 0.0, 0.0]
+                    ag.alive = False
+                    ag.color = [1.0, 0.0, 0.0]
+                    ag2.alive = False
+                    ag2.color = [1.0, 0.0, 0.0]
                     # print("agent col")
                     break
 
@@ -168,6 +168,6 @@ class CoverageWorld(World):
         for poi in self.landmarks:
             if not poi.done:
                 # costs = [eva_cost(ag.state.p_pos, ag.state.p_angle, poi.state.p_pos) for ag in self.agents]
-                costs = [time_cost(ag, poi, self.obstacles) for ag in self.agents]
+                costs = [safe_cost(ag, poi, self.obstacles) for ag in self.agents]
                 min_index, min_cost = min(enumerate(costs), key=operator.itemgetter(1))
                 poi.color = colors[min_index]

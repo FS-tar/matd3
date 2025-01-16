@@ -67,6 +67,7 @@ def time_cost(agent, poi, obstacle):
     根据论文中的时间优先相关公式计算智能体到目标点的最短距离
     如果有障碍物存在，计算智能体和目标点的连线上是否有障碍物，若有则排序时排后面，这里处理的方法是加上一个较大值1
     """
+
     theta = np.radians(agent.state.p_angle)
     RR_ = np.array([math.cos(theta), math.sin(theta)])
     RT = poi.state.p_pos - agent.state.p_pos
@@ -85,7 +86,8 @@ def time_cost(agent, poi, obstacle):
             gamma = math.atan(dis_BT / r)
             OT = poi.state.p_pos - O1
             if dis_BT > 0:
-                alpha = math.acos((OR[0] * OT[0] - OR[1] * OT[1]) / (np.linalg.norm(OT) * np.linalg.norm(OR)))
+                cosine_value = (OR[0] * OT[0] - OR[1] * OT[1]) / (np.linalg.norm(OT) * np.linalg.norm(OR))
+                alpha = math.acos(np.clip(cosine_value, -1, 1))
                 if delta < 0.5 * math.pi:
                     alpha = 2 * math.pi - alpha
             beta = 2 * math.pi - alpha - gamma
@@ -112,6 +114,13 @@ def time_cost(agent, poi, obstacle):
         return time2target(center1, center2) + cost3
     else:
         return time2target(center2, center1) + cost3
+
+
+def safe_cost(agent, poi, obstacle):
+    try:
+        return time_cost(agent, poi, obstacle)
+    except Exception as e:
+        print(f"An error occurred in time_cost: {e}")
 
 
 def polar2cartesian(rho, phi):

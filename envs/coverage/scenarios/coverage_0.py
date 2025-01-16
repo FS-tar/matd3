@@ -5,10 +5,24 @@ import operator
 
 import numpy as np
 
-from envs.coverage.utils import Vector2D, normalize_angle, time_cost
+from envs.coverage.utils import Vector2D, normalize_angle, safe_cost
 from envs.coverage.CoverageWorld import CoverageWorld
 from envs.coverage.core import Agent, Landmark, Obstacle
 from envs.coverage.scenario import BaseScenario
+
+
+pos_obs = np.array([
+    [[-0.22, -0.64, 0.061], [0.73, -0.28, 0.078], [-0.68, -0.63, 0.042], [0.29, 0.74, 0.067], [-0.67, -0.11, 0.073], [-0.71, 0.36, 0.054]],
+    [[0.73, -0.17, 0.072], [0.51,0.70, 0.076], [-0.74, 0.16, 0.042], [-0.38, -0.43, 0.052], [0.018, 0.70, 0.045], [-0.71,  0.73, 0.056]],
+    [[-0.48, 0.02, 0.061], [0.53, -0.75, 0.065], [-0.03, 0.41, 0.056], [0.21, 0.78, 0.056], [-0.70, -0.54, 0.075], [-0.28, -0.79, 0.064]],
+    [[-0.50, 0.28, 0.053], [-0.36, -0.58, 0.053], [0.69, 0.15, 0.079], [0.63, -0.31, 0.078], [0.53, 0.71, 0.049], [-0.17, 0.65, 0.073]],
+    [[-0.39, -0.54, 0.058], [0.62, -0.69, 0.07], [0.79, 0.58, 0.041], [0.59, 0.21, 0.055], [-0.44, 0.48, 0.059], [-0.71, 0.13, 0.046]],
+    [[-0.16, 0.69, 0.043], [-0.64, 0.71, 0.050], [0.59, -0.07, 0.049], [-0.28, -0.43, 0.050], [0.18, -0.75, 0.045], [-0.78, -0.11, 0.040]],
+    [[-0.62, -0.75, 0.054], [0.30, 0.70, 0.048], [-0.46, 0.61, 0.041], [0.04, -0.68, 0.054], [0.60, -0.04, 0.060], [0.74, -0.79, 0.061]],
+    [[0.70, -0.20, 0.068], [0.25, -0.61, 0.056], [-0.46, -0.25, 0.054], [-0.32, 0.49, 0.060], [-0.24, -0.68, 0.051], [0.65, 0.27, 0.044]],
+    [[0.05, -0.60, 0.044], [-0.62, -0.38, 0.057], [0.80, 0.36, 0.072], [-0.75, 0.11, 0.065], [-0.17, 0.47, 0.073], [0.39, 0.74, 0.074]],
+    [[-0.18, -0.64, 0.066], [0.77, 0.73, 0.068], [-0.03, 0.72, 0.067], [0.39, -0.61, 0.078], [-0.70, 0.21, 0.063], [0.67, 0.09, 0.064]]
+])
 
 
 class Scenario(BaseScenario):
@@ -93,7 +107,9 @@ class Scenario(BaseScenario):
             agent.alive = True
 
         # 产生不重叠的障碍物位置
-        obstacle_pos = self.generate_obstacle()
+        # obstacle_pos = self.generate_obstacle()
+        index = np.random.randint(0, len(pos_obs) - 1)
+        obstacle_pos = pos_obs[index]
         for i, obstacle in enumerate(world.obstacles):
             obstacle.color = np.array([0.5, 0.16, 0.16])
             obstacle.size = obstacle_pos[i][2]
@@ -127,11 +143,12 @@ class Scenario(BaseScenario):
         for poi in world.landmarks:
             if not poi.done:
                 # costs = [np.linalg.norm(ag.state.p_pos - poi.state.p_pos) for ag in world.agents]
-                costs = [time_cost(ag, poi, world.obstacles) for ag in world.agents]
+                costs = [safe_cost(ag, poi, world.obstacles) / 5 for ag in world.agents]
                 rew -= min(costs)
             elif poi.just:
                 poi.just = False
-                rew += self.rew_cover * poi.consume
+                cov = world.coverage_rate
+                rew += (self.rew_cover * math.exp(cov)) * poi.consume
                 poi.consume = 0.0
 
         # 全部覆盖完成
@@ -141,8 +158,8 @@ class Scenario(BaseScenario):
         # 出界惩罚
         for ag in world.agents:
             abs_pos = np.abs(ag.state.p_pos)
-            rew += np.sum(abs_pos[abs_pos > 1] - 1) * self.rew_out  # 对出界部分的长度进行计算
-            if (abs_pos > 1.0 * self.env_range).any():
+            rew += np.sum(abs_pos[abs_pos > 1] - 1) * self.rew_out * 3  # 对出界部分的长度进行计算
+            if (abs_pos > 1.2 * self.env_range).any():
                 rew += self.rew_out
 
         # 因碰撞而死的惩罚
@@ -197,8 +214,7 @@ class Scenario(BaseScenario):
     def done(self, agent, world):
         for ag in world.agents:
             abs_pos = np.abs(ag.state.p_pos)
-            # p_pos是二维的，abs_pos也是二维的，如果其中超过1.5.则越界
-            if (abs_pos > 1.5).any():
+            if (abs_pos > 1.5 * self.env_range).any():
                 return True
         return all(not ag.alive for ag in world.agents) or all([poi.done for poi in world.landmarks])
 

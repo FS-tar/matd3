@@ -29,8 +29,8 @@ class Runner:
         print("device:", args.device)
 
         # # Set random seed
-        np.random.seed(0)
-        torch.manual_seed(0)
+        # np.random.seed(0)
+        # torch.manual_seed(0)
 
         # Create N agents
         if self.args.algorithm == "MADDPG":
@@ -118,14 +118,14 @@ class Runner:
             for step in range(self.args.episode_limit):
                 a_n = [agent.choose_action(obs, noise_std=0) for agent, obs in zip(self.agent_n, obs_n)]
                 _, obs_next_n, r_n, done_n, _ = self.env_evaluate.step(a_n)
-                rew += r_n[0]
+                rew += sum(r_n)
                 obs_n = obs_next_n
                 if self.env_evaluate.world.collision:
                     col += 1
                 if self.env_evaluate.world.outRange:
                     out += 1
                 if all(done_n) or (step == self.args.episode_limit - 1):
-                    self.rewards.append(rew)
+                    self.rewards.append(rew / (step + 1))
                     self.coverage.append(self.env_evaluate.world.coverage_rate)
                     self.collision.append(col / (step + 1))
                     self.outRange.append(out / (step + 1))

@@ -38,7 +38,7 @@ def _get_env_config(parser: argparse.ArgumentParser):
 
     # agent
     group.add_argument("--agent_num", type=int, default=4, help="number of agents")
-    group.add_argument("--r_cover", type=float, default=0.2, help="coverage radius")
+    group.add_argument("--r_cover", type=float, default=0.22, help="coverage radius")
     group.add_argument("--r_comm", type=float, default=0.4, help="communication radius")
     group.add_argument("--angle_cover", type=float, default=120, help="agent coverage angle")
     group.add_argument("--max_speed", type=float, default=0.5, help="maximum linear speed")
@@ -49,8 +49,8 @@ def _get_env_config(parser: argparse.ArgumentParser):
 
     # obstacle parameters
     group.add_argument("--obstacle_num", type=int, default=6, help="number of obstacle")
-    group.add_argument("--obstacle_size_small", type=float, default=0.05, help="obstacle size of small")
-    group.add_argument("--obstacle_size_large", type=float, default=0.1, help="obstacle size of large")
+    group.add_argument("--obstacle_size_small", type=float, default=0.04, help="obstacle size of small")
+    group.add_argument("--obstacle_size_large", type=float, default=0.08, help="obstacle size of large")
     group.add_argument("--transmittance", type=float, default=0.0, help="obstacle transmittance,"
                                                                          "在这里设置是对所有障碍物统一进行设置")
     group.add_argument("--collision_flag", type=bool, default=False, help="碰撞之后覆盖的点不计算在内")
@@ -60,16 +60,16 @@ def _get_env_config(parser: argparse.ArgumentParser):
     group.add_argument("--poi_m_energy", type=int, default=3, help="poi max energy")
 
     # CBF
-    group.add_argument("--safe_control", type=bool, default=False, help="adopt the CBF")
+    group.add_argument("--safe_control", type=bool, default=True, help="adopt the CBF")
     group.add_argument("--border_CBF", type=bool, default=False, help="adopt the CBF")
 
 
 def _get_reward_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("reward parameters")
-    group.add_argument("--rew_cover", type=int, default=50, help="单位覆盖奖励")
-    group.add_argument("--rew_done", type=int, default=500, help="全部覆盖的一次性奖励")
+    group.add_argument("--rew_cover", type=int, default=40, help="单位覆盖奖励")
+    group.add_argument("--rew_done", type=int, default=1000, help="全部覆盖的一次性奖励")
     group.add_argument("--rew_collision", type=int, default=-30, help="碰撞惩罚")
-    group.add_argument("--rew_out", type=int, default=-100, help="出界惩罚")
+    group.add_argument("--rew_out", type=int, default=-200, help="出界惩罚")
 
 
 def _get_algorithm_config(parser: argparse.ArgumentParser):

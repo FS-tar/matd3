@@ -3,10 +3,9 @@ import operator
 
 import gym
 from gym import spaces
-from gym.envs.registration import EnvSpec
 import numpy as np
 from scipy.optimize import minimize
-from envs.coverage.utils import eva_cost, time_cost, angle_diff
+from envs.coverage.utils import eva_cost, safe_cost, angle_diff
 
 
 class MultiAgentEnv(gym.Env):
@@ -75,7 +74,7 @@ class MultiAgentEnv(gym.Env):
         for poi in self.landmarks:
             if not poi.done:
                 # costs = [eva_cost(ag.state.p_pos, ag.state.p_angle, poi.state.p_pos) for ag in self.agents]
-                costs = [time_cost(ag, poi, self.obstacle) for ag in self.agents]
+                costs = [safe_cost(ag, poi, self.obstacle) for ag in self.agents]
                 min_index, min_cost = min(enumerate(costs), key=operator.itemgetter(1))
                 voronoi_cell[min_index].append(poi)
         for i, ag in enumerate(self.agents):
@@ -102,7 +101,7 @@ class MultiAgentEnv(gym.Env):
                         ag.poi_info[idx] = np.array([0, 0, 0, 0])
                     else:
                         # min_poi = min(poi_list, key=lambda p: eva_cost(ag.state.p_pos, ag.state.p_angle, p.state.p_pos))
-                        min_poi = min(poi_list, key=lambda p: time_cost(ag, p, self.obstacle))
+                        min_poi = min(poi_list, key=lambda p: safe_cost(ag, p, self.obstacle))
                         ag.poi_info[idx] = np.array([
                             len(poi_list),
                             max(min_poi.m_energy - min_poi.energy, 0),
@@ -129,8 +128,11 @@ class MultiAgentEnv(gym.Env):
 
         for i, agent in enumerate(self.agents):
             if self.safe_control and agent.alive:
-                a_n = self.update_CBF3(agent, action_n[i])
-                action_n[i] = a_n
+                try:
+                    a_n = self.update_CBF3(agent, action_n[i])
+                    action_n[i] = a_n
+                except Exception as e:
+                    print(f"An error occurred in CBF: {e}")
             self._set_action(action_n[i], agent)
 
         # advance world state
@@ -142,7 +144,10 @@ class MultiAgentEnv(gym.Env):
 
         # 周期性更新观测
         if self.world.arglist.observation_type == 1 and self.stepnum % 15 == 0:
-            self.get_poi_info()
+            try:
+                self.get_poi_info()
+            except Exception as e:
+                print(f"An error occurred in poi partition: {e}")
         self.stepnum += 1
 
         # 协作任务共同奖励
@@ -393,10 +398,9 @@ class MultiAgentEnv(gym.Env):
 
         def fun(u_des):
             def v(u):
-                delta_v = u[0] - u_des[0]
-                delta_w = u[1] - u_des[2]
+                delta_u = u[0:2] - u_des[0:2]
                 delta_k = u[2] - u_des[2]
-                return np.sum(np.square(delta_v)) + 0.1 * np.sum(np.square(delta_w)) + 0.2 * np.sum(np.square(delta_k))
+                return np.sum(np.square(delta_u)) + 0.1 * np.sum(np.square(delta_k))
 
             return v
 
