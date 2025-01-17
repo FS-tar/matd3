@@ -121,6 +121,7 @@ def safe_cost(agent, poi, obstacle):
         return time_cost(agent, poi, obstacle)
     except Exception as e:
         print(f"An error occurred in time_cost: {e}")
+        return 5
 
 
 def polar2cartesian(rho, phi):

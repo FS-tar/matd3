@@ -129,7 +129,7 @@ class MultiAgentEnv(gym.Env):
         for i, agent in enumerate(self.agents):
             if self.safe_control and agent.alive:
                 try:
-                    a_n = self.update_CBF3(agent, action_n[i])
+                    a_n = self.update_CBF(agent, action_n[i])
                     action_n[i] = a_n
                 except Exception as e:
                     print(f"An error occurred in CBF: {e}")
@@ -157,224 +157,6 @@ class MultiAgentEnv(gym.Env):
         return action_n, obs_n, reward_n, done_n, self.world.solve_flag
 
     def update_CBF(self, agent, action_n):
-        buffer = 0.1 * self.world.env_range
-        l = 0.5 * agent.size
-        cons = ()
-        theta = math.radians(agent.state.p_angle)
-        pos_p = agent.state.p_pos + np.array([l * math.cos(theta), l * math.sin(theta)])
-
-        trans = np.zeros((2, 2))
-        trans[0, 0] = 2 * math.cos(theta)
-        trans[0, 1] = -2 * l * math.sin(theta)
-        trans[1, 0] = 2 * math.sin(theta)
-        trans[1, 1] = 2 * l * math.cos(theta)
-
-        # 控制率的边界限制
-        v_min, v_max, w_max = agent.min_speed, agent.max_speed, agent.max_angle_speed
-
-        def v_min_bound(x):  # 使用默认参数特性来捕获i的值
-            return x[0] - v_min
-
-        def v_max_bound(x):
-            return -x[0] + v_max
-
-        def w_bound(x):
-            return -abs(x[1]) + w_max
-
-        def k_bound(x):
-            return x[2] - 1
-
-        def collision_constraint(G_p, h_p):
-            def v(u):
-                return np.dot(G_p, u[0:2]) + h_p * u[2]
-
-            return v
-
-        def fun(udes):
-            def v(u):
-                delta_v = u[0] - udes[0]
-                delta_w = u[1] - udes[2]
-                delta_k = u[2] - udes[2]
-                return np.sum(np.square(delta_v)) + 0.1 * np.sum(np.square(delta_w)) + 0.2 * np.sum(np.square(delta_k))
-
-            return v
-
-        cons = cons + ({'type': 'ineq', 'fun': v_min_bound},)
-        cons = cons + ({'type': 'ineq', 'fun': v_max_bound},)
-        cons = cons + ({'type': 'ineq', 'fun': w_bound},)
-        cons = cons + ({'type': 'ineq', 'fun': k_bound},)
-
-        # 智能体和障碍物的CBF
-        for i, obst in enumerate(self.obstacle):
-            pos_obs = obst.state.p_pos
-            dis = np.linalg.norm(pos_p - pos_obs)
-            safe_dis = obst.size + agent.size
-            if dis > safe_dis + buffer:
-                continue
-            else:
-                h_coll = dis ** 2 - safe_dis ** 2
-                delta = np.zeros((1, 2))
-                delta[0, 0] = (pos_p - pos_obs)[0]
-                delta[0, 1] = (pos_p - pos_obs)[1]
-                lgh = np.dot(delta, trans)
-                h_p = h_coll ** 3
-                cons = cons + ({'type': 'ineq', 'fun': collision_constraint(lgh, h_p)},)
-
-        # 智能体之间
-        for i, other in enumerate(self.agents):
-            if other is agent:
-                continue
-            else:
-                # beta = math.radians(self.agents[i].state.p_angle) + self.agents[j].state.p_vel[1] * self.world.dt
-                # dx = self.agents[j].state.p_vel[0] * math.cos(beta) * self.world.dt
-                # dy = self.agents[j].state.p_vel[0] * math.sin(beta) * self.world.dt
-                # pos_j = self.agents[j].state.p_pos + np.array([dx, dy])
-                dis = np.linalg.norm(pos_p - other.state.p_pos)
-                safe_dis = 2 * agent.size + 2 * v_max * self.world.dt
-                if dis > safe_dis + buffer:
-                    continue
-                else:
-                    h_coll = dis ** 2 - safe_dis ** 2
-                    delta = np.zeros((1, 2))
-                    delta[0, 0] = (pos_p - other.state.p_pos)[0]
-                    delta[0, 1] = (pos_p - other.state.p_pos)[1]
-                    lgh = np.dot(delta, trans)
-                    h_p = h_coll ** 3
-                    cons = cons + ({'type': 'ineq', 'fun': collision_constraint(lgh, h_p)},)
-
-        if self.border_CBF:
-            # 出界约束
-            x, y = pos_p
-            if abs(x) > 0.9:
-                h_coll = 1 - x ** 2
-                trans_m = np.zeros((1, 2))
-                trans_m[0, 0] = -2 * x * math.cos(theta)
-                trans_m[0, 1] = 2 * l * math.sin(theta) * x
-                h_p = h_coll ** 3
-                cons = cons + ({'type': 'ineq', 'fun': collision_constraint(trans_m, h_p)},)
-
-            if abs(y) > 0.9:
-                h_coll = 1 - y ** 2
-                trans_m = np.zeros((1, 2))
-                trans_m[0, 0] = -2 * y * math.sin(theta)
-                trans_m[0, 1] = -2 * l * math.cos(theta) * y
-                h_p = h_coll ** 3
-                cons = cons + ({'type': 'ineq', 'fun': collision_constraint(trans_m, h_p)},)
-
-        udes = np.append(action_n, 1)
-        udes[0] = abs(udes[0]) * v_max
-        udes[1] *= w_max
-
-        res = minimize(fun(udes), udes, constraints=cons, method='SLSQP')
-
-        if not res.success:
-            safe_action = udes
-            print("failed", )
-        else:
-            safe_action = res.x
-
-        a_n = safe_action[0:2]
-        a_n[0] = safe_action[0] / v_max
-        a_n[1] = safe_action[1] / w_max
-
-        return a_n
-
-    def update_CBF2(self, agent, action_n):
-        x, y = agent.state.p_pos
-        theta = math.radians(agent.state.p_angle)
-        buffer = 0.2 * self.world.env_range
-        rotation = 1  # 0为逆时针转，1为顺时针转, 2为直行
-
-        # 控制率的边界限制
-        v_min, v_max, w_max = agent.min_speed, agent.max_speed, agent.max_angle_speed
-        r = v_min / w_max
-        trans = np.zeros((2, 2))
-        trans[0, 0] = 2 * math.cos(theta)
-        trans[0, 1] = -2 * r * math.cos(theta)
-        trans[1, 0] = 2 * math.sin(theta)
-        trans[1, 1] = -2 * r * math.sin(theta)
-
-        def v_min_bound(x):
-            return x[0] - v_min
-
-        def v_max_bound(x):
-            return -x[0] + v_max
-
-        def w_bound(x):
-            return -abs(x[1]) + w_max
-
-        def k_bound(x):
-            return x[2] - 1
-
-        def collision_constraint(G_p, hp):
-            def v(u):
-                return np.dot(G_p, u[0:2]) + hp * u[2]
-
-            return v
-
-        def fun(u_des):
-            def v(u):
-                delta_v = u[0] - u_des[0]
-                delta_w = u[1] - u_des[2]
-                delta_k = u[2] - u_des[2]
-                return np.sum(np.square(delta_v)) + 0.1 * np.sum(np.square(delta_w)) + 0.2 * np.sum(np.square(delta_k))
-
-            return v
-
-        cons = ()
-        cons = cons + ({'type': 'ineq', 'fun': v_min_bound},)
-        cons = cons + ({'type': 'ineq', 'fun': v_max_bound},)
-        cons = cons + ({'type': 'ineq', 'fun': w_bound},)
-        cons = cons + ({'type': 'ineq', 'fun': k_bound},)
-
-        for item in self.agents + self.obstacle:
-            if item is agent:
-                continue
-            x_o, y_o = item.state.p_pos
-            beta = math.atan2(y_o - y, x_o - x)
-            alpha = angle_diff(beta, theta)
-            dis = np.linalg.norm(item.state.p_pos - agent.state.p_pos)
-            if (('agent' in item.name and alpha < 90 and dis < buffer) or
-                    ('obstacle' in item.name) and dis < buffer):
-                RR_ = np.array([math.cos(theta), math.sin(theta)])
-                RT = np.array(item.state.p_pos - agent.state.p_pos)
-                if RR_[0] * RT[1] - RR_[1] * RT[0] > 0:
-                    center = np.array([x - r * math.sin(theta), y + r * math.cos(theta)])
-                    rotation = 1  # 逆时针圆弧计算圆心，求解失败，顺时针转
-                else:
-                    center = np.array([x + r * math.sin(theta), y - r * math.cos(theta)])
-                    rotation = 0
-                d_safe = r + agent.size + item.size * 1.2
-                h_coll = np.linalg.norm(center - item.state.p_pos) ** 2 - d_safe ** 2
-                delta = np.zeros((1, 2))
-                delta[0, 0] = center[0] - item.state.p_pos[0]
-                delta[0, 1] = center[1] - item.state.p_pos[1]
-                lgh = np.dot(delta, trans)
-                h_p = h_coll
-                cons = cons + ({'type': 'ineq', 'fun': collision_constraint(lgh, h_p)},)
-
-        udes = np.append(action_n, 1)
-        udes[0] = abs(udes[0]) * v_max
-        udes[1] *= w_max
-
-        res = minimize(fun(udes), udes, constraints=cons, method='SLSQP')
-        rotation_map = [w_max, -w_max, 0]
-
-        if not res.success:
-            # print("failed", h_data)
-            udes[0] = v_min
-            udes[1] = rotation_map[rotation]
-            safe_action = udes
-        else:
-            # print("success", h_data)
-            safe_action = res.x
-
-        a_n = safe_action[0:2]
-        a_n[0] = safe_action[0] / v_max
-        a_n[1] = safe_action[1] / w_max
-        return a_n
-
-    def update_CBF3(self, agent, action_n):
         # 控制率的边界限制
         v_min, v_max, w_max = agent.min_speed, agent.max_speed, agent.max_angle_speed
 
@@ -423,10 +205,6 @@ class MultiAgentEnv(gym.Env):
         h0 = buffer
         a = 100
 
-        h_data = []
-        h1_data = []
-        h2_data = []
-
         for item in self.agents + self.obstacle:
             if item is agent:
                 continue
@@ -444,9 +222,6 @@ class MultiAgentEnv(gym.Env):
                 l1 = math.exp(a * (h1 - h0))
                 l2 = math.exp(a * (h2 - h0))
                 h_coll = math.log(l1 + l2) / a + h0 - math.log(2) / a
-                h_data.append(h_coll)
-                h1_data.append(h1)
-                h2_data.append(h2)
                 # 偏导
                 h1_x, h1_y = 2 * (x + r * sin - x_o), 2 * (y - r * cos - y_o)
                 h1_t = h1_x * r * cos + h1_y * r * sin
@@ -464,7 +239,7 @@ class MultiAgentEnv(gym.Env):
                 rotation = 1 if RR_[0] * RT[1] - RR_[1] * RT[0] > 0 else 0
 
         udes = np.append(action_n, 1)
-        udes[0] = abs(udes[0]) * v_max
+        udes[0] = 0.5 * (udes[0] + 1) * v_max
         udes[1] *= w_max
 
         res = minimize(fun(udes), udes, constraints=cons, method='SLSQP')
@@ -480,7 +255,7 @@ class MultiAgentEnv(gym.Env):
             safe_action = res.x
 
         a_n = safe_action[0:2]
-        a_n[0] = safe_action[0] / v_max
+        a_n[0] = (2 * safe_action[0] / v_max) - 1
         a_n[1] = safe_action[1] / w_max
 
         # print(action_n, "\t", a_n)

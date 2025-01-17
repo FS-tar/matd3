@@ -143,7 +143,7 @@ class Scenario(BaseScenario):
         for poi in world.landmarks:
             if not poi.done:
                 # costs = [np.linalg.norm(ag.state.p_pos - poi.state.p_pos) for ag in world.agents]
-                costs = [safe_cost(ag, poi, world.obstacles) / 5 for ag in world.agents]
+                costs = [safe_cost(ag, poi, world.obstacles) / 10 for ag in world.agents]
                 rew -= min(costs)
             elif poi.just:
                 poi.just = False

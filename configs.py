@@ -60,7 +60,7 @@ def _get_env_config(parser: argparse.ArgumentParser):
     group.add_argument("--poi_m_energy", type=int, default=3, help="poi max energy")
 
     # CBF
-    group.add_argument("--safe_control", type=bool, default=True, help="adopt the CBF")
+    group.add_argument("--safe_control", type=bool, default=False, help="adopt the CBF")
     group.add_argument("--border_CBF", type=bool, default=False, help="adopt the CBF")
 
 

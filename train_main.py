@@ -78,8 +78,8 @@ class Runner:
                     obs_n = obs_next_n
                     self.total_steps += 1
 
-                    self.env.render()
-                    time.sleep(0.01)
+                    # self.env.render()
+                    # time.sleep(0.01)
 
                     # Decay noise_std
                     if self.args.use_noise_decay:
