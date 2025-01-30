@@ -44,7 +44,7 @@ class Runner:
 
         self.replay_buffer = ReplayBuffer(self.args)
 
-        self.total_steps, self.total_episode = 0, 0
+        self.total_steps, self.total_episodes = 0, 0
         self.noise_std = self.args.noise_std_init  # Initialize noise_std
         self.noise_std_decay = (self.args.noise_std_init - self.args.noise_std_min) / self.args.noise_decay_steps
 
@@ -65,9 +65,9 @@ class Runner:
             self.load_mode(self.args.load_path)
 
         try:   # 使用try-catch的原因：避免因为中断训练而导致数据没有保存
-            while self.total_steps < self.args.max_train_steps:
+            while self.total_episodes < self.args.max_train_episodes:
                 obs_n = self.env.reset()
-                self.total_episode += 1
+                self.total_episodes += 1
                 for _ in range(self.args.episode_limit):
                     # Each agent selects actions based on its own local observations(add noise for exploration)
                     a_n = [agent.choose_action(obs, noise_std=self.noise_std) for agent, obs in
@@ -86,20 +86,19 @@ class Runner:
                         self.noise_std = self.noise_std - self.noise_std_decay \
                             if self.noise_std - self.noise_std_decay > self.args.noise_std_min else self.args.noise_std_min
 
-                    if (self.replay_buffer.current_size > self.args.batch_size
-                            and self.total_steps % self.args.train_freq == 0):
+                    if self.replay_buffer.current_size > self.args.batch_size:
                         # Train each agent individually
                         for agent_id in range(self.args.N):
                             self.agent_n[agent_id].train(self.replay_buffer, self.agent_n)
 
-                    if self.total_steps % self.args.evaluate_freq == 0:
-                        self.evaluate_policy()
-
-                    if self.total_steps % self.args.save_model_freq == 0:
-                        self.save_model()
-
                     if all(done_n):
                         break
+
+                if self.total_episodes % self.args.evaluate_freq == 0:
+                    self.evaluate_policy()
+
+                if self.total_episodes % self.args.save_model_freq == 0:
+                    self.save_model()
 
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
@@ -137,8 +136,8 @@ class Runner:
 
         # print record data
         print_freq = self.args.evaluate_nums
-        output = format("Steps: %d, Rew: %.2f, Cov:%.2f, Col:%.3f, Out: %.3f, States: %d"
-                        % (self.total_steps,
+        output = format("Episodes: %.1fk, Steps: %d, Rew: %.2f, Cov:%.2f, Col:%.3f, Out: %.3f, States: %d"
+                        % (self.total_episodes / 1000, self.total_steps,
                            float(np.mean(self.rewards[-print_freq:])),
                            float(np.mean(self.coverage[-print_freq:])),
                            float(np.mean(self.collision[-print_freq:])),
@@ -175,12 +174,12 @@ class Runner:
 
     def save_model(self):
         time_now = time.strftime('%m%d_%H%M%S')
-        save_path = os.path.join(self.model_path, "Steps_{:03d}_{}k_{}".format(
-            int(self.total_steps) // self.args.save_model_freq, self.args.save_model_freq // 1000, time_now))
+        save_path = os.path.join(self.model_path, "episodes_{:03d}_{}".format(self.total_episodes // 1000,
+                                                                              time_now))
         os.makedirs(save_path, exist_ok=True)
         for agent_id in range(self.args.N):
             self.agent_n[agent_id].save_model(save_path, agent_id)
-        print('=time:{} episode:{} step:{}  save'.format(time_now, self.total_episode, self.total_steps))
+        print('=time:{} episode:{} step:{}  save'.format(time_now, self.total_episodes, self.total_steps))
 
     def load_mode(self, load_model_path):
         for agent_id in range(self.args.N):
@@ -197,11 +196,12 @@ class Runner:
 
         time_now = time.strftime('%m%d_%H%M%S')
         print('=time:{} episode:{} step:{}  save record data success'.
-              format(time_now, self.total_episode, self.total_steps))
+              format(time_now, self.total_episodes, self.total_steps))
 
     def display(self, file_name, is_save_gif):
         model_path = ("./results/{}/{}/model/".format(self.env_name, file_name) +
                       os.listdir("./results/{}/{}/model/".format(self.env_name, file_name))[-1])
+        print(model_path)
         self.load_mode(model_path)
 
         time_now = time.strftime('%m%d_%H%M%S')
@@ -279,7 +279,7 @@ if __name__ == '__main__':
 
     # display
     # filename = "MADDPG_1231_171038"
-    # filename = "MATD3_0114_100"
+    # filename = "MATD3_0124_152540"
     # save_gif = True
     # runner.display(filename, save_gif)
 

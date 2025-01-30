@@ -16,15 +16,15 @@ def get_config():
 
 def _get_train_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("train parameters")
-    group.add_argument("--max_train_steps", type=int, default=int(5e6),
+    group.add_argument("--max_train_episodes", type=int, default=int(5e4),
                        help=" Maximum number of training episodes")
     group.add_argument("--episode_limit", type=int, default=150, help="Maximum number of steps per episode")
-    group.add_argument("--evaluate_freq", type=int, default=int(2e4),
-                       help="Evaluate the policy every 'evaluate_freq' steps")
+    group.add_argument("--evaluate_freq", type=int, default=200,
+                       help="Evaluate the policy every 'evaluate_freq' episodes")
     group.add_argument("--evaluate_nums", type=int, default=50, help="Evaluate times")
     group.add_argument("--train_freq", type=int, default=1, help="Evaluate every '~' steps")
-    group.add_argument("--save_model_freq", type=int, default=int(5e5)
-                       , help="save model every '~' steps")
+    group.add_argument("--save_model_freq", type=int, default=10000
+                       , help="save model every '~' episodes")
     group.add_argument("--load_old_model", type=bool, default=False, help="whether load trained model")
     group.add_argument("--load_path", type=str, help="whether load trained 6model",
                        default="model/coverage/MADDPG_1231_094415/Episode_0.01k_1231_094424")
@@ -38,7 +38,7 @@ def _get_env_config(parser: argparse.ArgumentParser):
 
     # agent
     group.add_argument("--agent_num", type=int, default=4, help="number of agents")
-    group.add_argument("--r_cover", type=float, default=0.22, help="coverage radius")
+    group.add_argument("--r_cover", type=float, default=0.25, help="coverage radius")
     group.add_argument("--r_comm", type=float, default=0.4, help="communication radius")
     group.add_argument("--angle_cover", type=float, default=120, help="agent coverage angle")
     group.add_argument("--max_speed", type=float, default=0.5, help="maximum linear speed")
@@ -66,7 +66,7 @@ def _get_env_config(parser: argparse.ArgumentParser):
 
 def _get_reward_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("reward parameters")
-    group.add_argument("--rew_cover", type=int, default=40, help="单位覆盖奖励")
+    group.add_argument("--rew_cover", type=int, default=50, help="单位覆盖奖励")
     group.add_argument("--rew_done", type=int, default=1000, help="全部覆盖的一次性奖励")
     group.add_argument("--rew_collision", type=int, default=-30, help="碰撞惩罚")
     group.add_argument("--rew_out", type=int, default=-200, help="出界惩罚")

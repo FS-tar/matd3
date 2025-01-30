@@ -258,7 +258,6 @@ class MultiAgentEnv(gym.Env):
         a_n[0] = (2 * safe_action[0] / v_max) - 1
         a_n[1] = safe_action[1] / w_max
 
-        # print(action_n, "\t", a_n)
         return a_n
 
     def reset(self):
@@ -308,7 +307,7 @@ class MultiAgentEnv(gym.Env):
 
         if agent.movable:
             # 采用做差的方式进行更新，是因为采用Relu网络得到的输出值域在[0,+inf)
-            agent.action.u[0] = abs(action[0]) * agent.max_speed  # miu:线性加速度
+            agent.action.u[0] = 0.5 * (action[0] + 1) * agent.max_speed  # miu:线性加速度
             agent.action.u[1] = action[1] * agent.max_angle_speed  # omega:角加速度
 
     # reset rendering assets
