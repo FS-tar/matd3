@@ -5,6 +5,16 @@ import torch
 device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
 
 
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    if value.lower() in ("yes", "true", "t", "1"):
+        return True
+    if value.lower() in ("no", "false", "f", "0"):
+        return False
+    raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
 def get_config():
     parser = argparse.ArgumentParser("reinforcement learning experiments for multi-agent environments")
     _get_train_config(parser)
@@ -25,7 +35,7 @@ def _get_train_config(parser: argparse.ArgumentParser):
     group.add_argument("--train_freq", type=int, default=50, help="Evaluate every '~' steps")
     group.add_argument("--save_model_freq", type=int, default=10000
                        , help="save model every '~' episodes")
-    group.add_argument("--load_old_model", type=bool, default=False, help="whether load trained model")
+    group.add_argument("--load_old_model", type=str2bool, default=False, help="whether load trained model")
     group.add_argument("--load_path", type=str, help="whether load trained 6model",
                        default="results/coverage/MATD3_aaai_0710_111114/model/episodes_080_0710_204651")
 

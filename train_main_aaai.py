@@ -70,8 +70,8 @@ class Runner:
         # path
         self.model_path, self.data_path, self.run_path = None, None, None
 
-        already_model_file = "MATD3_aaai_0710_111114"
-        self.load_already_model(already_model_file)
+        if self.args.load_old_model:
+            self.load_already_model(self.args.load_path)
 
         # tensorboard
         self.writer = None
@@ -187,7 +187,7 @@ class Runner:
 
     def create_dir(self):
         time_now = time.strftime('%m%d_%H%M%S')
-        save_paths = "./results/{}/{}_{}".format(self.env_name, self.args.algorithm, time_now)
+        save_paths = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
         os.makedirs(save_paths, exist_ok=True)
 
         names = ["/model", "/data_train", "/runs"]
@@ -214,9 +214,7 @@ class Runner:
             self.agent_n[agent_id].load_model(load_model_path, agent_id)
         print("load trained model success")
     
-    def load_already_model(self, file_name):
-        model_path = ("./results/{}/{}/model/episodes_090_0710_214205".format(self.env_name, file_name))
-                    #   os.listdir("./results/{}/{}/model/episodes_090_0710_214205".format(self.env_name, file_name)))
+    def load_already_model(self, model_path):
         print(model_path)
         for agent_id in range(self.args.N):
             self.agent_n[agent_id].load_already_model(model_path, agent_id)

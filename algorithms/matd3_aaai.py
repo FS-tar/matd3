@@ -34,7 +34,7 @@ class MATD3_aaai(object):
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=self.lr_c)
 
     # Each agent selects actions based on its own local observations(add noise for exploration)
-    def choose_action(self, obs, noise_std):
+    def choose_action(self, obs, obs_new=None, noise_std=0):
         with torch.no_grad():
             # 将obs转换为tensor并移到正确的设备上
             obs = torch.unsqueeze(torch.tensor(obs, dtype=torch.float, device=self.device), 0)
@@ -51,7 +51,8 @@ class MATD3_aaai(object):
 
     def train(self, replay_buffer, agent_n):
         self.actor_pointer += 1
-        batch_obs_n, batch_a_n, batch_r_n, batch_obs_next_n, batch_done_n = replay_buffer.sample()
+        sample = replay_buffer.sample()
+        batch_obs_n, batch_a_n, batch_r_n, batch_obs_next_n, batch_done_n = sample[:5]
 
         # Compute target_Q
         with torch.no_grad():
