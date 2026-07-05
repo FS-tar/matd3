@@ -96,7 +96,7 @@ def _get_reward_config(parser: argparse.ArgumentParser):
 
 def _get_algorithm_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("algorithm parameters")
-    group.add_argument("--algorithm", type=str, default="MATD3_cbf", help="MATD3_angle、MATD3_speed、MATD3_cbf、MATD3_aaai or MADDPG or MATD3")
+    group.add_argument("--algorithm", type=str, default="MATD3_aaai", help="MATD3_angle、MATD3_speed、MATD3_cbf、MATD3_aaai or MADDPG or MATD3")
     group.add_argument("--device", default=device, help="torch device")
     group.add_argument("--max_action", type=float, default=1.0, help="Max action")
     group.add_argument("--buffer_size", type=int, default=int(1e6), help="The capacity of the replay buffer")

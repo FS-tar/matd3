@@ -141,13 +141,7 @@ class Runner:
                 obs_new_by_worker[worker_id] = msg["obs_new_n"]
 
             while self.total_episodes < self.args.max_train_episodes:
-                actions_by_worker = []
-                noise_std = self.noise_std
-                for obs_n, cbs_n_new in zip(obs_by_worker, obs_new_by_worker):
-                    a_n = [agent.choose_action(obs, cbs_new, noise_std=noise_std) for agent, obs, cbs_new in
-                           zip(self.agent_n, obs_n, cbs_n_new)]
-                    actions_by_worker.append(a_n)
-
+                actions_by_worker = self._choose_parallel_actions(obs_by_worker, obs_new_by_worker)
                 step_messages = workers.step(actions_by_worker)
                 for msg in step_messages:
                     if msg.get("type") != "step":
@@ -168,6 +162,42 @@ class Runner:
             self._flush_rollout_batch(rollout_batch)
         finally:
             workers.close()
+
+    def _choose_parallel_actions(self, obs_by_worker, obs_new_by_worker):
+        worker_count = len(obs_by_worker)
+        actions_by_worker = [[] for _ in range(worker_count)]
+        noise_std = self.noise_std
+
+        for agent_id, agent in enumerate(self.agent_n):
+            obs_batch = np.asarray([obs_by_worker[worker_id][agent_id] for worker_id in range(worker_count)],
+                                   dtype=np.float32)
+
+            with torch.no_grad():
+                obs_tensor = torch.tensor(obs_batch, dtype=torch.float, device=agent.device)
+                if hasattr(agent, "middle"):
+                    obs_new_batch = np.asarray(
+                        [obs_new_by_worker[worker_id][agent_id] for worker_id in range(worker_count)],
+                        dtype=np.float32)
+                    obs_new_tensor = torch.tensor(obs_new_batch, dtype=torch.float, device=agent.device)
+                    features = agent.base(obs_tensor)
+                    features = agent.middle(features, obs_new_tensor)
+                    action_batch = agent.head(features)
+                elif hasattr(agent, "base") and hasattr(agent, "head"):
+                    features = agent.base(obs_tensor)
+                    action_batch = agent.head(features)
+                else:
+                    action_batch = agent.actor(obs_tensor)
+
+                action_batch = action_batch.cpu().numpy()
+
+            if noise_std > 0:
+                action_batch = action_batch + np.random.normal(0, noise_std, size=action_batch.shape)
+            action_batch = np.clip(action_batch, -agent.max_action, agent.max_action)
+
+            for worker_id in range(worker_count):
+                actions_by_worker[worker_id].append(action_batch[worker_id])
+
+        return actions_by_worker
 
     def _flush_rollout_batch(self, rollout_batch):
         if not rollout_batch:
