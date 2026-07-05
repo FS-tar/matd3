@@ -5,7 +5,7 @@ import operator
 
 import numpy as np
 
-from envs.coverage.utils import Vector2D, normalize_angle, safe_cost
+from envs.coverage.utils import Vector2D, normalize_angle, safe_cost, sort_obstacles
 from envs.coverage.CoverageWorld import CoverageWorld
 from envs.coverage.core import Agent, Landmark, Obstacle
 from envs.coverage.scenario import BaseScenario
@@ -28,6 +28,7 @@ pos_obs = np.array([
 class Scenario(BaseScenario):
     def __init__(self, arglist=None):
         self.arglist = arglist
+        self.algorithm = arglist.algorithm
 
         self.num_pois = arglist.poi_num
         self.num_obstacle = arglist.obstacle_num
@@ -51,6 +52,7 @@ class Scenario(BaseScenario):
         self.rew_cover = self.arglist.rew_cover  # 每单位能量覆盖奖励
         self.rew_done = self.arglist.rew_done
         self.rew_collision = self.arglist.rew_collision
+        self.rew_out_speed = self.arglist.rew_out_speed
         self.rew_out = self.arglist.rew_out
 
     def make_world(self):
@@ -141,11 +143,7 @@ class Scenario(BaseScenario):
     def reward(self, agent, world):
         rew = 0.0
         for poi in world.landmarks:
-            if not poi.done:
-                # costs = [np.linalg.norm(ag.state.p_pos - poi.state.p_pos) for ag in world.agents]
-                costs = [safe_cost(ag, poi, world.obstacles) / 10 for ag in world.agents]
-                rew -= min(costs)
-            elif poi.just:
+            if poi.just:
                 poi.just = False
                 cov = world.coverage_rate
                 rew += (self.rew_cover * math.exp(cov)) * poi.consume
@@ -158,14 +156,9 @@ class Scenario(BaseScenario):
         # 出界惩罚
         for ag in world.agents:
             abs_pos = np.abs(ag.state.p_pos)
-            rew += np.sum(abs_pos[abs_pos > 1] - 1) * self.rew_out * 3  # 对出界部分的长度进行计算
+            rew += np.sum(abs_pos[abs_pos > 1] - 1) * self.rew_out  # 对出界部分的长度进行计算
             if (abs_pos > 1.2 * self.env_range).any():
                 rew += self.rew_out
-
-        # 因碰撞而死的惩罚
-        # for ag in world.agents:
-        #     if not ag.alive:
-        #         rew += self.rew_collision
 
         # 智能体间的碰撞惩罚
         for i, ag in enumerate(world.agents):
@@ -181,7 +174,12 @@ class Scenario(BaseScenario):
                 dis = np.linalg.norm(ag.state.p_pos - obstacle.state.p_pos)
                 if dis < obstacle.size + ag.size + self.buffer_size:
                     rew += self.rew_collision
-
+            
+        # 超速惩罚
+        if self.algorithm=='MATD3_speed':
+            for ag in world.agents:
+                if ag.state.p_vel[1] > ag.max_angle_speed:
+                    rew += self.rew_out_speed
         return rew
 
     def observation(self, agent, world):
@@ -193,11 +191,18 @@ class Scenario(BaseScenario):
             info_agents.append(other.state.p_pos - agent.state.p_pos)
             info_agents.append([normalize_angle(other.state.p_angle - agent.state.p_angle)])
 
-        # 障碍物的观测
-        info_obstacle = []
-        for obst in world.obstacles:
-            info_obstacle.append(obst.state.p_pos - agent.state.p_pos)
-            info_obstacle.append([obst.size])
+        
+            
+            # obs_num = 1
+            # if len(world.obstacles) > 0 and len(world.obstacles) >= obs_num:
+            #     obstacles = sort_obstacles(world, agent)
+            #     for i, obst in enumerate(obstacles):
+            #         if i >= obs_num:
+            #             break
+            #         info_obstacle.append(obst.state.p_pos - agent.state.p_pos)
+            #         info_obstacle.append([obst.size])
+            # else:
+            #     info_obstacle.append([0, 0, 0])
 
         # 目标点的观测
         info_pois = []
@@ -207,9 +212,27 @@ class Scenario(BaseScenario):
             for poi in world.landmarks:
                 info_pois.append(poi.state.p_pos - agent.state.p_pos)
                 info_pois.append([max(poi.m_energy - poi.energy, 0)])
-
-        return np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
-                              info_agents + info_obstacle + info_pois)
+        
+        # 障碍物的观测
+        info_new = []
+        if self.algorithm == "MATD3_cbf":
+            for obst in world.obstacles:
+                info_new.append(obst.state.p_pos - agent.state.p_pos)
+                info_new.append([obst.size])
+            return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
+                               info_agents + info_pois), np.concatenate(info_new)]
+            
+        elif self.algorithm == "MATD3_speed":
+            info_new = [agent.state.p_vel[1], agent.max_angle_speed]
+            return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
+                              info_agents + info_pois), np.array(info_new)]
+        elif self.algorithm == "MATD3_angle":
+            info_new = [agent.r_cover, agent.angle_cover]
+            return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
+                              info_agents + info_pois), np.array(info_new)]
+        else:
+            return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
+                              info_agents + info_pois), np.array(info_new)]
 
     def done(self, agent, world):
         for ag in world.agents:

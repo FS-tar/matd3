@@ -34,6 +34,72 @@ class Actor(nn.Module):
         a = self.max_action * torch.tanh(self.fc3(x))
         return a
 
+class ActorBase(nn.Module):
+    def __init__(self, args, agent_id):
+        super(ActorBase, self).__init__()
+        self.device = args.device
+        self.fc1 = nn.Linear(args.obs_dim_n[agent_id], args.hidden_dim).to(args.device)
+        self.fc2 = nn.Linear(args.hidden_dim, args.hidden_dim).to(args.device)
+        if args.use_orthogonal_init:
+            orthogonal_init(self.fc1)
+            orthogonal_init(self.fc2)
+
+    def forward(self, x):
+        x = x.to(self.device)
+        x = F.relu(self.fc1(x))
+        features = F.relu(self.fc2(x))
+        return features
+
+class ActorMiddle(nn.Module):
+    def __init__(self, args, agent_id):
+        super(ActorMiddle, self).__init__()
+        self.device = args.device
+
+        # 计算合并后特征的维度
+        # 来自 Base 的特征维度 + 新观测的维度
+        concatenated_dim = args.hidden_dim + args.obs_new_dim_n[agent_id]
+
+        # 定义两层全连接网络
+        # 第一层: 将合并后的特征映射到隐藏层
+        self.fc_middle1 = nn.Linear(concatenated_dim, args.hidden_dim).to(args.device)
+        # 第二层: 保持维度，为 Head 网络准备输出
+        self.fc_middle2 = nn.Linear(args.hidden_dim, args.hidden_dim).to(args.device)
+
+        if args.use_orthogonal_init:
+            orthogonal_init(self.fc_middle1)
+            orthogonal_init(self.fc_middle2)
+
+    def forward(self, features_from_base, obs_new):
+        """
+        接收两个输入:
+        - features_from_base: 来自 ActorBase 的特征张量
+        - obs_new: 新的观测数据张量
+        """
+        # 确保输入都在正确的设备上
+        features_from_base = features_from_base.to(self.device)
+        obs_new = obs_new.to(self.device)
+
+        # 1. 沿特征维度（最后一个维度）合并两个输入
+        x = torch.cat([features_from_base, obs_new], dim=-1)
+        
+        # 2. 通过两层网络处理
+        x = F.relu(self.fc_middle1(x))
+        features_for_head = F.relu(self.fc_middle2(x))
+        
+        return features_for_head
+
+class ActorHead(nn.Module):
+    def __init__(self, args, agent_id):
+        super(ActorHead, self).__init__()
+        self.max_action = args.max_action
+        self.device = args.device
+        self.fc3 = nn.Linear(args.hidden_dim, args.action_dim_n[agent_id]).to(args.device)
+        if args.use_orthogonal_init:
+            orthogonal_init(self.fc3)
+
+    def forward(self, features):
+        a = self.max_action * torch.tanh(self.fc3(features))
+        return a
 
 class Critic_MADDPG(nn.Module):
     def __init__(self, args):

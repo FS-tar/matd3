@@ -1,8 +1,12 @@
-__pycache__/
-*.egg-info/
+﻿__pycache__/
 *.pyc
-
 *.pkl
-.idea/
+*.egg-info/
 
+.venv/
+.history/
+.idea/
+.agents/
 results/
+.git_backup_*/
+code.md

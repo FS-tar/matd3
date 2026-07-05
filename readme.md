@@ -1,0 +1,107 @@
+# MATD3_7_18
+
+## 项目简介
+
+这是一个基于多智能体深度强化学习的覆盖控制实验项目。项目主要对自定义 `coverage` 环境中的多智能体展开训练与评估，支持以下算法：
+
+- `MADDPG`
+- `MATD3`
+- `MATD3_aaai`
+- `MATD3_cbf`
+- `MATD3_speed`
+- `MATD3_angle`
+
+项目使用的环境为自定义覆盖场景，智能体需要最大化覆盖率并避免碰撞与越界。
+
+## 主要目录
+
+- `algorithms/`
+  - `maddpg.py`
+  - `matd3.py`
+  - `matd3_aaai.py`
+  - `matd3_aaai_cbf.py`
+  - `replay_buffer.py`
+  - `replay_buffer_aaai.py`
+  - `networks.py`
+- `envs/`
+  - `make_env.py`
+  - `coverage/` 自定义覆盖环境实现
+- `train_main.py` 基线训练入口脚本
+- `train_main_aaai.py` AAAI 版本训练入口脚本
+- `configs.py` 参数配置入口
+- `requestment.txt` Python 依赖列表
+- `results/` 训练生成的模型、日志和 TensorBoard 数据
+
+## 依赖安装
+
+推荐使用 Python 3.8+ 环境。
+
+```bash
+pip install -r requestment.txt
+```
+
+如果环境中未安装 `torch`，请根据本机 CUDA 版本单独安装。
+
+## 运行方式
+
+### 1. 基线训练
+
+使用 `train_main.py` 启动训练：
+
+```bash
+python train_main.py --algorithm MATD3 --env_name coverage --scenario_name coverage_0
+```
+
+### 2. AAAI 版本训练
+
+使用 `train_main_aaai.py` 启动训练：
+
+```bash
+python train_main_aaai.py --algorithm MATD3_cbf --env_name coverage --scenario_name coverage_0
+```
+
+> `train_main_aaai.py` 当前实现中会在 `Runner` 类中加载已有模型路径，如需重新训练或测试，请根据需求修改对应路径或注释加载逻辑。
+
+### 3. 常用参数说明
+
+所有参数均在 `configs.py` 中定义，可通过命令行覆盖：
+
+- `--max_train_episodes` 训练最大回合数
+- `--episode_limit` 每个回合最大步数
+- `--evaluate_freq` 评估频率
+- `--save_model_freq` 模型保存频率
+- `--env_name` 环境名称（当前仅支持 `coverage`）
+- `--scenario_name` 场景名称，例如 `coverage_0`
+- `--agent_num` 智能体数量
+- `--algorithm` 算法名称
+- `--batch_size` 训练批次大小
+- `--lr_a`、`--lr_c` 学习率
+- `--noise_std_init` 噪声标准差初始值
+- `--gamma` 折扣因子
+
+## 结果与输出
+
+训练结果保存在 `results/<env_name>/<algorithm>_<timestamp>/` 目录下，典型结构：
+
+- `model/` 保存训练模型
+- `data_train/` 保存统计数据：`reward.csv`、`coverage.csv`、`collision.csv`、`outRange.csv`、`done_steps.csv`
+- `runs/` TensorBoard 日志文件
+
+## TensorBoard 可视化
+
+训练完成后，可使用以下命令查看训练曲线：
+
+```bash
+tensorboard --logdir results/coverage/<algorithm>_<timestamp>/runs
+```
+
+## 环境说明
+
+`envs/make_env.py` 负责构建 `coverage` 环境；环境定义位于 `envs/coverage/` 目录下。智能体使用局部观测和动作空间交互，奖励包括覆盖奖励、完成奖励、碰撞惩罚和越界惩罚。
+
+## 说明与建议
+
+- 若想使用其他算法，请修改 `--algorithm` 参数。
+- 若需添加新场景或环境，请在 `envs/coverage/scenarios/` 目录中编写场景脚本，并在 `--scenario_name` 中指定。
+- 若出现依赖冲突，请优先检查 `torch` 和 `gym` 版本。
+

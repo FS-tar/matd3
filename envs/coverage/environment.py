@@ -5,7 +5,7 @@ import gym
 from gym import spaces
 import numpy as np
 from scipy.optimize import minimize
-from envs.coverage.utils import eva_cost, safe_cost, angle_diff
+from envs.coverage.utils import eva_cost, safe_cost, angle_diff, target_partition
 
 
 class MultiAgentEnv(gym.Env):
@@ -49,6 +49,7 @@ class MultiAgentEnv(gym.Env):
         # configure spaces
         self.action_space = []
         self.observation_space = []
+        self.observation_new_space = []
         for agent in self.agents:
             total_action_space = []
             # physical action space
@@ -60,8 +61,10 @@ class MultiAgentEnv(gym.Env):
             # total action space
             self.action_space.append(total_action_space[0])
             # observation space
-            obs_dim = len(observation_callback(agent, self.world))  # 根据coverage_0中的成员函数observation计算观测向量
+            obs_dim = len(observation_callback(agent, self.world)[0])  # 根据coverage_0中的成员函数observation计算观测向量
+            obs_new_dim = len(observation_callback(agent, self.world)[1])
             self.observation_space.append(spaces.Box(low=-np.inf, high=+np.inf, shape=(obs_dim,), dtype=np.float32))
+            self.observation_new_space.append(spaces.Box(low=-np.inf, high=+np.inf, shape=(obs_new_dim,), dtype=np.float32))
             # gym.space.Box是OpenAI gym中的一个空间类，用来表示具有连续值的状态或动作空间，shape表示空间的形状
 
         # rendering
@@ -69,61 +72,9 @@ class MultiAgentEnv(gym.Env):
         self.viewers = [None]
         self._reset_render()
 
-    def get_poi_info(self):
-        voronoi_cell = {key: [] for key in range(self.n)}
-        for poi in self.landmarks:
-            if not poi.done:
-                # costs = [eva_cost(ag.state.p_pos, ag.state.p_angle, poi.state.p_pos) for ag in self.agents]
-                costs = [safe_cost(ag, poi, self.obstacle) for ag in self.agents]
-                min_index, min_cost = min(enumerate(costs), key=operator.itemgetter(1))
-                voronoi_cell[min_index].append(poi)
-        for i, ag in enumerate(self.agents):
-            if len(voronoi_cell[i]):
-                # 进行6分区
-                div_cell = {key: [] for key in range(6)}
-                RR_ = np.array([math.cos(np.radians(ag.state.p_angle)),
-                                math.sin(np.radians(ag.state.p_angle))])
-                for poi in voronoi_cell[i]:
-                    # 计算RR_与RT的夹角theta，并根据叉乘的大小判断正负，顺时针为负
-                    RT = poi.state.p_pos - ag.state.p_pos
-                    RT_norm = np.linalg.norm(RT)
-                    cos_theta = np.dot(RR_, RT) / RT_norm
-                    theta = np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
-                    if np.cross(RR_, RT) < 0:  # 顺时针为负
-                        theta = 360 - theta
-                    # 计算theta 判断分区
-                    index = int(((theta + 30) % 360) // 60)
-                    div_cell[index].append(poi)
-                # 计算每个分区的最小值
-                for idx in range(6):
-                    poi_list = div_cell[idx]
-                    if not poi_list:
-                        ag.poi_info[idx] = np.array([0, 0, 0, 0])
-                    else:
-                        # min_poi = min(poi_list, key=lambda p: eva_cost(ag.state.p_pos, ag.state.p_angle, p.state.p_pos))
-                        min_poi = min(poi_list, key=lambda p: safe_cost(ag, p, self.obstacle))
-                        ag.poi_info[idx] = np.array([
-                            len(poi_list),
-                            max(min_poi.m_energy - min_poi.energy, 0),
-                            min_poi.state.p_pos[0] - ag.state.p_pos[0],
-                            min_poi.state.p_pos[1] - ag.state.p_pos[1]
-                        ])
-            else:
-                ag.poi_rew = np.zeros((6, 4))
-                idx = 0
-                for j, ag2 in enumerate(self.agents):
-                    if i != j and len(voronoi_cell[i]) != 0:
-                        max_poi = max(voronoi_cell[j],
-                                      key=lambda p: eva_cost(ag2.state.p_pos, ag2.state.p_angle, p.state.p_pos))
-                        ag2.poi_info[idx] = np.array([
-                            1, max(max_poi.m_energy - max_poi.energy, 0),
-                            max_poi.state.p_pos[0] - ag.state.p_pos[0],
-                            max_poi.state.p_pos[1] - ag.state.p_pos[1]
-                        ])
-                        idx += 1
-
     def step(self, action_n):  # action_n为4*3的列表
         obs_n = []
+        obs_n_new = []
         self.agents = self.world.policy_agents
 
         for i, agent in enumerate(self.agents):
@@ -140,12 +91,13 @@ class MultiAgentEnv(gym.Env):
 
         # record observation for each agent
         for agent in self.agents:
-            obs_n.append(self._get_obs(agent))
+            obs_n.append(self._get_obs(agent)[0])
+            obs_n_new.append(self._get_obs(agent)[1])
 
         # 周期性更新观测
         if self.world.arglist.observation_type == 1 and self.stepnum % 15 == 0:
             try:
-                self.get_poi_info()
+                target_partition(self.world)
             except Exception as e:
                 print(f"An error occurred in poi partition: {e}")
         self.stepnum += 1
@@ -154,7 +106,7 @@ class MultiAgentEnv(gym.Env):
         reward_n = [self._get_reward(self.agents[0]) * self.n] * self.n
         done_n = [self._get_done(self.agents[0])] * self.n
 
-        return action_n, obs_n, reward_n, done_n, self.world.solve_flag
+        return action_n, obs_n, obs_n_new, reward_n, done_n, self.world.solve_flag
 
     def update_CBF(self, agent, action_n):
         # 控制率的边界限制
@@ -267,10 +219,13 @@ class MultiAgentEnv(gym.Env):
         self._reset_render()
         # record observations for each agent
         obs_n = []
+        obs_n_new = []
         self.agents = self.world.policy_agents
         for agent in self.agents:
-            obs_n.append(self._get_obs(agent))
-        return obs_n
+            obs_n.append(self._get_obs(agent)[0])
+            obs_n_new.append(self._get_obs(agent)[1])
+
+        return obs_n, obs_n_new
 
     # get info used for benchmarking
     def _get_info(self, agent):

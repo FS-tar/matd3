@@ -1,6 +1,7 @@
 import math
 import numpy as np
 import sympy as sp
+import operator
 
 
 def normalize_angle(angle):
@@ -122,6 +123,83 @@ def safe_cost(agent, poi, obstacle):
     except Exception as e:
         print(f"An error occurred in time_cost: {e}")
         return 5
+
+
+def target_partition(world):
+    """根据广义维诺划分进行全局目标分配，然后根据状态压缩编码更新智能体的观测"""
+    def cell_index(agent, target):
+        """根据智能体和目标点的位置确定维诺子单元"""
+        RR_ = np.array([math.cos(np.radians(agent.state.p_angle)),
+                        math.sin(np.radians(agent.state.p_angle))])
+        RT = target.state.p_pos - agent.state.p_pos
+        RT_norm = np.linalg.norm(RT)
+        cos_theta = np.dot(RR_, RT) / RT_norm
+        theta = np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
+        if cross_product(RR_, RT) < 0:  # 由于theta的范围只在[0,180],不能直接进行分区
+            theta = 360 - theta
+        idx = int(((theta + 30) % 360) // 60)   # 计算theta 判断分区
+        return idx
+
+    voronoi_cell = {key: [] for key in range(len(world.policy_agents))}
+    for poi in world.landmarks:
+        if not poi.done:
+            costs = [safe_cost(ag, poi, world.obstacles) for ag in world.agents]
+            min_index, min_cost = min(enumerate(costs), key=operator.itemgetter(1))
+            voronoi_cell[min_index].append(poi)
+    for i, ag in enumerate(world.agents):
+        div_cell = {key: [] for key in range(6)}      # 进行6分区
+        if len(voronoi_cell[i]):
+            for poi in voronoi_cell[i]:
+                index = cell_index(ag, poi)
+                div_cell[index].append(poi)
+            # 计算每个分区的最小值
+            for idx in range(6):
+                poi_list = div_cell[idx]
+                if not poi_list:
+                    ag.poi_info[idx] = np.array([0, 0, 0, 0])
+                else:
+                    min_poi = min(poi_list, key=lambda p: safe_cost(ag, p, world.obstacles))
+                    ag.poi_info[idx] = np.array([
+                        len(poi_list),
+                        max(min_poi.m_energy - min_poi.energy, 0),
+                        min_poi.state.p_pos[0] - ag.state.p_pos[0],
+                        min_poi.state.p_pos[1] - ag.state.p_pos[1]])
+        else:
+            # 如果当前智能体的维诺单元中没有目标点，则将全局中的最近点添加到观测中
+            ag.poi_info = np.zeros((6, 4))
+            poi_list = []
+            for poi in world.landmarks:
+                if not poi.done:
+                    poi_list.append(poi)
+            if len(poi_list) > 0:
+                min_poi = min(poi_list, key=lambda p: safe_cost(ag, p, world.obstacles))
+                index = cell_index(ag, min_poi)
+                ag.poi_info[index] = np.array([1, max(min_poi.m_energy - min_poi.energy, 0),
+                                               min_poi.state.p_pos[0] - ag.state.p_pos[0],
+                                               min_poi.state.p_pos[1] - ag.state.p_pos[1]])
+
+
+def sort_obstacles(world, agent):
+    """
+    将环境中的障碍物按到智能体的距离排序
+    """
+
+    # 1. 计算每个 obstacle 到 agent 的距离
+    distances = []
+    for obst in world.obstacles:
+        distance = np.linalg.norm(obst.state.p_pos - agent.state.p_pos)  # 使用 NumPy 计算欧氏距离
+        distances.append(distance)
+
+    # 2. 创建一个 (distance, obstacle) 对的列表
+    obstacle_distance_pairs = list(zip(distances, world.obstacles))
+
+    # 3. 根据距离对列表进行排序
+    obstacle_distance_pairs.sort(key=lambda x: x[0])  # 使用 lambda 函数提取距离作为排序的 key
+
+    # 4. 提取排序后的 obstacles 列表
+    sorted_obstacles = [obstacle for distance, obstacle in obstacle_distance_pairs]
+
+    return sorted_obstacles
 
 
 def polar2cartesian(rho, phi):

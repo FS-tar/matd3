@@ -29,6 +29,7 @@ class CoverageWorld(World):
     def update_collision(self):
         self.collision = False
         self.outRange = False
+        self.out_speed = False
         # 检查出界
         for ag in self.agents:
             abs_pos = np.abs(ag.state.p_pos)
@@ -47,8 +48,8 @@ class CoverageWorld(World):
                 dist = np.linalg.norm(ag.state.p_pos - obst.state.p_pos)
                 if dist < (ag.size + obst.size):
                     self.collision = True
-                    ag.alive = False
-                    ag.color = [1.0, 0.0, 0.0]
+                    # ag.alive = False
+                    # ag.color = [1.0, 0.0, 0.0]
                     # print("obst col")
                     break
 
@@ -64,12 +65,23 @@ class CoverageWorld(World):
                 dist = np.linalg.norm(ag.state.p_pos - ag2.state.p_pos)
                 if dist < 2 * ag.size:
                     self.collision = True
-                    ag.alive = False
-                    ag.color = [1.0, 0.0, 0.0]
-                    ag2.alive = False
-                    ag2.color = [1.0, 0.0, 0.0]
+                    # ag.alive = False
+                    # ag.color = [1.0, 0.0, 0.0]
+                    # ag2.alive = False
+                    # ag2.color = [1.0, 0.0, 0.0]
                     # print("agent col")
                     break
+        
+        # 检查最大角速速度
+        if self.arglist.algorithm == "MATD3_speed":
+            for i, ag in enumerate(self.agents):
+                if self.collision or self.out_speed:
+                    break
+                if not ag.alive:
+                    continue
+                if ag.state.p_vel[1] > ag.max_angle_speed:  # 超过了最大角速度
+                    self.out_speed = True
+                    ag.alive = False
 
     def apply_action_force(self, p_force):
         for i, agent in enumerate(self.agents):

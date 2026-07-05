@@ -7,6 +7,7 @@ from torch.utils.tensorboard import SummaryWriter
 from algorithms.replay_buffer import ReplayBuffer
 from algorithms.maddpg import MADDPG
 from algorithms.matd3 import MATD3
+from algorithms.matd3_aaai import MATD3_aaai
 import copy
 from configs import get_config
 from envs.make_env import make_env
@@ -39,6 +40,9 @@ class Runner:
         elif self.args.algorithm == "MATD3":
             print("Algorithm: MATD3")
             self.agent_n = [MATD3(args, agent_id) for agent_id in range(args.N)]
+        elif self.args.algorithm == "MATD3_aaai":
+            print("Algorithm: MATD3_aaai")
+            self.agent_n = [MATD3_aaai(args, agent_id) for agent_id in range(args.N)]
         else:
             print("Wrong!!!")
 
@@ -63,7 +67,7 @@ class Runner:
 
         if args.load_old_model:
             self.load_mode(self.args.load_path)
-
+    
         try:   # 使用try-catch的原因：避免因为中断训练而导致数据没有保存
             while self.total_episodes < self.args.max_train_episodes:
                 obs_n = self.env.reset()
@@ -86,7 +90,8 @@ class Runner:
                         self.noise_std = self.noise_std - self.noise_std_decay \
                             if self.noise_std - self.noise_std_decay > self.args.noise_std_min else self.args.noise_std_min
 
-                    if self.replay_buffer.current_size > self.args.batch_size:
+                    if (self.replay_buffer.current_size > self.args.batch_size and
+                            self.total_steps % self.args.train_freq == 0):
                         # Train each agent individually
                         for agent_id in range(self.args.N):
                             self.agent_n[agent_id].train(self.replay_buffer, self.agent_n)
@@ -275,13 +280,13 @@ if __name__ == '__main__':
     args = parser.parse_args()
     runner = Runner(args)
 
-    runner.run()
+    # runner.run()
 
     # display
     # filename = "MADDPG_1231_171038"
-    # filename = "MATD3_0124_152540"
-    # save_gif = True
-    # runner.display(filename, save_gif)
+    filename = "MATD3_aaai_cbf_0711_004038"
+    save_gif = True
+    runner.display(filename, save_gif)
 
     # tensorboard
     # tensorboard --logdir=results/coverage/MATD3_1231_170819/runs

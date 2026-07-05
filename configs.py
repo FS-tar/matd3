@@ -16,19 +16,18 @@ def get_config():
 
 def _get_train_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("train parameters")
-    group.add_argument("--max_train_episodes", type=int, default=int(5e4),
+    group.add_argument("--max_train_episodes", type=int, default=int(1e5),
                        help=" Maximum number of training episodes")
-    group.add_argument("--episode_limit", type=int, default=150, help="Maximum number of steps per episode")
+    group.add_argument("--episode_limit", type=int, default=180, help="Maximum number of steps per episode")
     group.add_argument("--evaluate_freq", type=int, default=200,
                        help="Evaluate the policy every 'evaluate_freq' episodes")
     group.add_argument("--evaluate_nums", type=int, default=50, help="Evaluate times")
-    group.add_argument("--train_freq", type=int, default=1, help="Evaluate every '~' steps")
+    group.add_argument("--train_freq", type=int, default=50, help="Evaluate every '~' steps")
     group.add_argument("--save_model_freq", type=int, default=10000
                        , help="save model every '~' episodes")
     group.add_argument("--load_old_model", type=bool, default=False, help="whether load trained model")
     group.add_argument("--load_path", type=str, help="whether load trained 6model",
-                       default="model/coverage/MADDPG_1231_094415/Episode_0.01k_1231_094424")
-
+                       default="results/coverage/MATD3_aaai_0710_111114/model/episodes_080_0710_204651")
 
 def _get_env_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("env parameters")
@@ -38,21 +37,25 @@ def _get_env_config(parser: argparse.ArgumentParser):
 
     # agent
     group.add_argument("--agent_num", type=int, default=4, help="number of agents")
-    group.add_argument("--r_cover", type=float, default=0.25, help="coverage radius")
     group.add_argument("--r_comm", type=float, default=0.4, help="communication radius")
-    group.add_argument("--angle_cover", type=float, default=120, help="agent coverage angle")
+    # ********************** 修改覆盖角度和覆盖半径 **************************
+    group.add_argument("--angle_cover", type=float, default=120, help="agent coverage angle:120")
+    group.add_argument("--r_cover", type=float, default=0.3, help="coverage radius:0.3")
+    # **********************************************************************
     group.add_argument("--max_speed", type=float, default=0.5, help="maximum linear speed")
     group.add_argument("--min_speed", type=float, default=0.1, help="minimum linear speed")
-    group.add_argument("--max_angle_speed", type=float, default=0.5 * math.pi, help="maximum angular speed")
-    group.add_argument("--observation_type", type=int, default=1,
-                       help="1: Voronoi-based observation; 2: traditional stacked observation")
-
+    # ********************** 智能体角速度 ***********************************
+    group.add_argument("--max_angle_speed", type=float, default=0.5 * math.pi, help="maximum angular speed:0.5")
+    # **********************************************************************
+    group.add_argument("--observation_type", type=int, default=1,help="1: Voronoi-based observation; 2: traditional stacked observation")
+    
     # obstacle parameters
-    group.add_argument("--obstacle_num", type=int, default=6, help="number of obstacle")
+    # ********************** 修改障碍物数量 ***********************************
+    group.add_argument("--obstacle_num", type=int, default=3, help="number of obstacle")
+    # ************************************************************************
     group.add_argument("--obstacle_size_small", type=float, default=0.04, help="obstacle size of small")
     group.add_argument("--obstacle_size_large", type=float, default=0.08, help="obstacle size of large")
-    group.add_argument("--transmittance", type=float, default=0.0, help="obstacle transmittance,"
-                                                                         "在这里设置是对所有障碍物统一进行设置")
+    group.add_argument("--transmittance", type=float, default=0.0, help="obstacle transmittance,""在这里设置是对所有障碍物统一进行设置")
     group.add_argument("--collision_flag", type=bool, default=False, help="碰撞之后覆盖的点不计算在内")
 
     # poi target parameters
@@ -68,13 +71,16 @@ def _get_reward_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("reward parameters")
     group.add_argument("--rew_cover", type=int, default=50, help="单位覆盖奖励")
     group.add_argument("--rew_done", type=int, default=1000, help="全部覆盖的一次性奖励")
-    group.add_argument("--rew_collision", type=int, default=-30, help="碰撞惩罚")
-    group.add_argument("--rew_out", type=int, default=-200, help="出界惩罚")
+    group.add_argument("--rew_collision", type=int, default=-20, help="碰撞惩罚-20")
+    group.add_argument("--rew_out", type=int, default=-100, help="出界惩罚")
+    # group.add_argument("--kl_rew", type=int, default=0.1, help="KL奖励系数")
+    # group.add_argument("--max_kl", type=int, default=2, help="限制的最大KL")
+    group.add_argument("--rew_out_speed", type=int, default=-20, help="超速惩罚")
 
 
 def _get_algorithm_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("algorithm parameters")
-    group.add_argument("--algorithm", type=str, default="MATD3", help="MADDPG or MATD3")
+    group.add_argument("--algorithm", type=str, default="MATD3_cbf", help="MATD3_angle、MATD3_speed、MATD3_cbf、MATD3_aaai or MADDPG or MATD3")
     group.add_argument("--device", default=device, help="torch device")
     group.add_argument("--max_action", type=float, default=1.0, help="Max action")
     group.add_argument("--buffer_size", type=int, default=int(1e6), help="The capacity of the replay buffer")
