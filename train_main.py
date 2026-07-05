@@ -164,7 +164,7 @@ class Runner:
 
     def create_dir(self):
         time_now = time.strftime('%m%d_%H%M%S')
-        save_paths = "./results/{}/{}_{}".format(self.env_name, self.args.algorithm, time_now)
+        save_paths = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
         os.makedirs(save_paths, exist_ok=True)
 
         names = ["/model", "/data_train", "/runs"]
