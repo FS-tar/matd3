@@ -47,6 +47,10 @@ class ReplayBuffer_aaai(object):
         self.count = (self.count + 1) % self.buffer_size  # When the 'count' reaches max_size, it will be reset to 0.
         self.current_size = min(self.current_size + 1, self.buffer_size)
 
+    def store_transitions(self, transitions):
+        for transition in transitions:
+            self.store_transition(*transition)
+
     def sample(self, ):
         index = np.random.choice(self.current_size, size=self.batch_size, replace=False)
         

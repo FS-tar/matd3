@@ -38,6 +38,12 @@ def _get_train_config(parser: argparse.ArgumentParser):
     group.add_argument("--load_old_model", type=str2bool, default=False, help="whether load trained model")
     group.add_argument("--load_path", type=str, help="whether load trained 6model",
                        default="results/coverage/MATD3_aaai_0710_111114/model/episodes_080_0710_204651")
+    group.add_argument("--parallel_rollout", type=str2bool, default=True,
+                       help="whether collect environment rollouts with worker processes")
+    group.add_argument("--num_workers", type=int, default=8,
+                       help="number of parallel rollout worker processes")
+    group.add_argument("--rollout_chunk_size", type=int, default=16,
+                       help="number of transitions buffered before batch insertion")
 
 def _get_env_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("env parameters")

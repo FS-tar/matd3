@@ -162,9 +162,15 @@ class Runner:
         self.writer.add_scalar(tags[3], np.mean(self.outRange[-print_freq:]), self.total_steps)
         self.writer.add_scalar(tags[4], np.mean(self.done_steps[-print_freq:]), self.total_steps)
 
+    def _result_run_name(self, time_now):
+        result_tag = "FS-tar"
+        algorithm_name = str(self.args.algorithm)
+        if result_tag not in algorithm_name:
+            algorithm_name = "{}_{}".format(algorithm_name, result_tag)
+        return "{}_{}".format(algorithm_name, time_now)
     def create_dir(self):
         time_now = time.strftime('%m%d_%H%M%S')
-        save_paths = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
+        save_paths = "./results/{}/{}".format(self.env_name, self._result_run_name(time_now))
         os.makedirs(save_paths, exist_ok=True)
 
         names = ["/model", "/data_train", "/runs"]

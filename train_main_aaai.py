@@ -1,4 +1,5 @@
 import os
+import multiprocessing as mp
 import time
 import imageio
 import numpy as np
@@ -12,6 +13,7 @@ from algorithms.matd3_aaai_cbf import MATD3_aaai_cbf
 import copy
 from configs import get_config
 from envs.make_env import make_env
+from envs.parallel_rollout import ParallelRolloutWorkers
 
 
 class Runner:
@@ -77,64 +79,125 @@ class Runner:
         self.writer = None
 
     def run(self, ):
-        # self.evaluate_policy()
         self.create_dir()
 
-        # if args.load_old_model:
-        #     self.load_mode(self.args.load_path)
-        
-        try:   # 使用try-catch的原因：避免因为中断训练而导致数据没有保存
-            while self.total_episodes < self.args.max_train_episodes:
-                obs_n, cbs_n_new = self.env.reset()
-                self.total_episodes += 1
-                for _ in range(self.args.episode_limit):
-                    # Each agent selects actions based on its own local observations(add noise for exploration)
-                    a_n = [agent.choose_action(obs, cbs_new, noise_std=self.noise_std) for agent, obs, cbs_new in
-                           zip(self.agent_n, obs_n, cbs_n_new)]
-                    action_n, obs_next_n, obs_next_n_new, r_n, done_n, _ = self.env.step(a_n)
-                    # 动作奖励相似的的惩罚
-                    # r_kl_n = [agent.kl_reward(obs, cbs_new) for agent, obs, cbs_new in
-                    #        zip(self.agent_n, obs_n, cbs_n_new)]
-       
-                    # r_n = [x + y for x, y in zip(r_n, r_kl_n)]
-                    # Store the transition
-                    self.replay_buffer.store_transition(obs_n, cbs_n_new, action_n, r_n, obs_next_n, obs_next_n_new, done_n)
-                    obs_n = obs_next_n
-                    cbs_n_new = obs_next_n_new
-                    self.total_steps += 1
-
-                    # self.env.render()
-                    # time.sleep(0.01)
-
-                    # Decay noise_std
-                    if self.args.use_noise_decay:
-                        self.noise_std = self.noise_std - self.noise_std_decay \
-                            if self.noise_std - self.noise_std_decay > self.args.noise_std_min else self.args.noise_std_min
-
-                    if (self.replay_buffer.current_size > self.args.batch_size and
-                            self.total_steps % self.args.train_freq == 0):
-                        # Train each agent individually
-                        for agent_id in range(self.args.N):
-                            self.agent_n[agent_id].train(self.replay_buffer, self.agent_n)
-
-                    if all(done_n):
-                        break
-
-                if self.total_episodes % self.args.evaluate_freq == 0:
-                    self.evaluate_policy()
-
-                if self.total_episodes % self.args.save_model_freq == 0:
-                    self.save_model()
+        try:
+            if self._use_parallel_rollout():
+                print("Parallel rollout: {} workers, chunk size {}".format(
+                    self.args.num_workers, self.args.rollout_chunk_size))
+                self._run_parallel_rollout()
+            else:
+                self._run_serial_rollout()
 
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
         except Exception as e:
             print(f"An error occurred: {e}")
         finally:
-            # 无论是否发生异常，都会执行这个块
             self.save_record_data()
             self.env.close()
             self.env_evaluate.close()
+
+    def _use_parallel_rollout(self):
+        return bool(getattr(self.args, "parallel_rollout", False)) and int(getattr(self.args, "num_workers", 1)) > 1
+
+    def _run_serial_rollout(self):
+        while self.total_episodes < self.args.max_train_episodes:
+            obs_n, cbs_n_new = self.env.reset()
+            self.total_episodes += 1
+            for _ in range(self.args.episode_limit):
+                a_n = [agent.choose_action(obs, cbs_new, noise_std=self.noise_std) for agent, obs, cbs_new in
+                       zip(self.agent_n, obs_n, cbs_n_new)]
+                action_n, obs_next_n, obs_next_n_new, r_n, done_n, _ = self.env.step(a_n)
+                self.replay_buffer.store_transition(obs_n, cbs_n_new, action_n, r_n, obs_next_n, obs_next_n_new, done_n)
+                obs_n = obs_next_n
+                cbs_n_new = obs_next_n_new
+                self._after_env_step()
+
+                if all(done_n):
+                    break
+
+            if self.total_episodes % self.args.evaluate_freq == 0:
+                self.evaluate_policy()
+
+            if self.total_episodes % self.args.save_model_freq == 0:
+                self.save_model()
+
+    def _run_parallel_rollout(self):
+        worker_count = max(2, int(self.args.num_workers))
+        chunk_size = max(1, int(self.args.rollout_chunk_size))
+        workers = ParallelRolloutWorkers(self.args, worker_count)
+        rollout_batch = []
+
+        try:
+            ready_messages = workers.start()
+            obs_by_worker = [None] * worker_count
+            obs_new_by_worker = [None] * worker_count
+            for msg in ready_messages:
+                if msg.get("type") != "ready":
+                    raise RuntimeError("Unexpected rollout worker message: {}".format(msg))
+                worker_id = msg["worker_id"]
+                obs_by_worker[worker_id] = msg["obs_n"]
+                obs_new_by_worker[worker_id] = msg["obs_new_n"]
+
+            while self.total_episodes < self.args.max_train_episodes:
+                actions_by_worker = []
+                noise_std = self.noise_std
+                for obs_n, cbs_n_new in zip(obs_by_worker, obs_new_by_worker):
+                    a_n = [agent.choose_action(obs, cbs_new, noise_std=noise_std) for agent, obs, cbs_new in
+                           zip(self.agent_n, obs_n, cbs_n_new)]
+                    actions_by_worker.append(a_n)
+
+                step_messages = workers.step(actions_by_worker)
+                for msg in step_messages:
+                    if msg.get("type") != "step":
+                        raise RuntimeError("Unexpected rollout worker message: {}".format(msg))
+
+                    worker_id = msg["worker_id"]
+                    obs_by_worker[worker_id] = msg["obs_n"]
+                    obs_new_by_worker[worker_id] = msg["obs_new_n"]
+                    rollout_batch.append(msg["transition"])
+
+                    if len(rollout_batch) >= chunk_size:
+                        rollout_batch = self._flush_rollout_batch(rollout_batch)
+
+                    if msg["episode_finished"]:
+                        rollout_batch = self._flush_rollout_batch(rollout_batch)
+                        self._finish_episode()
+
+            self._flush_rollout_batch(rollout_batch)
+        finally:
+            workers.close()
+
+    def _flush_rollout_batch(self, rollout_batch):
+        if not rollout_batch:
+            return []
+        batch_size = len(rollout_batch)
+        self.replay_buffer.store_transitions(rollout_batch)
+        for _ in range(batch_size):
+            self._after_env_step()
+        return []
+
+    def _after_env_step(self):
+        self.total_steps += 1
+
+        if self.args.use_noise_decay:
+            self.noise_std = self.noise_std - self.noise_std_decay \
+                if self.noise_std - self.noise_std_decay > self.args.noise_std_min else self.args.noise_std_min
+
+        if (self.replay_buffer.current_size > self.args.batch_size and
+                self.total_steps % self.args.train_freq == 0):
+            for agent_id in range(self.args.N):
+                self.agent_n[agent_id].train(self.replay_buffer, self.agent_n)
+
+    def _finish_episode(self):
+        self.total_episodes += 1
+
+        if self.args.evaluate_freq > 0 and self.total_episodes % self.args.evaluate_freq == 0:
+            self.evaluate_policy()
+
+        if self.args.save_model_freq > 0 and self.total_episodes % self.args.save_model_freq == 0:
+            self.save_model()
 
     def evaluate_policy(self):
         for _ in range(self.args.evaluate_nums):
@@ -185,9 +248,15 @@ class Runner:
         self.writer.add_scalar(tags[3], np.mean(self.outRange[-print_freq:]), self.total_steps)
         self.writer.add_scalar(tags[4], np.mean(self.done_steps[-print_freq:]), self.total_steps)
 
+    def _result_run_name(self, time_now):
+        result_tag = "FS-tar"
+        algorithm_name = str(self.args.algorithm)
+        if result_tag not in algorithm_name:
+            algorithm_name = "{}_{}".format(algorithm_name, result_tag)
+        return "{}_{}".format(algorithm_name, time_now)
     def create_dir(self):
         time_now = time.strftime('%m%d_%H%M%S')
-        save_paths = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
+        save_paths = "./results/{}/{}".format(self.env_name, self._result_run_name(time_now))
         os.makedirs(save_paths, exist_ok=True)
 
         names = ["/model", "/data_train", "/runs"]
@@ -306,6 +375,7 @@ class Runner:
 
 
 if __name__ == '__main__':
+    mp.freeze_support()
     parser = get_config()
     args = parser.parse_args()
     runner = Runner(args)
