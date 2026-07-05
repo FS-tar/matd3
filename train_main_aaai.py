@@ -14,6 +14,7 @@ import copy
 from configs import get_config
 from envs.make_env import make_env
 from envs.parallel_rollout import ParallelRolloutWorkers
+from envs.parallel_sampler import AsyncParallelSampler, build_policy_state
 
 
 class Runner:
@@ -80,9 +81,14 @@ class Runner:
 
     def run(self, ):
         self.create_dir()
+        self._configure_main_torch_threads()
 
         try:
-            if self._use_parallel_rollout():
+            if self._use_async_sampling():
+                print("Async sampling: {} workers, chunk size {}, policy sync {}".format(
+                    self._env_worker_count(), self.args.sampler_chunk_size, self.args.policy_sync_interval))
+                self._run_async_sampling()
+            elif self._use_parallel_rollout():
                 print("Parallel rollout: {} workers, chunk size {}".format(
                     self.args.num_workers, self.args.rollout_chunk_size))
                 self._run_parallel_rollout()
@@ -97,6 +103,20 @@ class Runner:
             self.save_record_data()
             self.env.close()
             self.env_evaluate.close()
+
+    def _configure_main_torch_threads(self):
+        if self.args.torch_threads and self.args.torch_threads > 0:
+            torch.set_num_threads(self.args.torch_threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+
+    def _env_worker_count(self):
+        return int(self.args.num_env_workers or self.args.num_workers)
+
+    def _use_async_sampling(self):
+        return bool(getattr(self.args, "async_sampling", False)) and self._env_worker_count() > 1
 
     def _use_parallel_rollout(self):
         return bool(getattr(self.args, "parallel_rollout", False)) and int(getattr(self.args, "num_workers", 1)) > 1
@@ -122,6 +142,34 @@ class Runner:
 
             if self.total_episodes % self.args.save_model_freq == 0:
                 self.save_model()
+
+    def _run_async_sampling(self):
+        worker_count = max(2, self._env_worker_count())
+        sampler = AsyncParallelSampler(
+            self.args,
+            worker_count,
+            build_policy_state(self.agent_n),
+            self.noise_std,
+        )
+        next_sync_step = max(1, int(self.args.policy_sync_interval))
+
+        try:
+            sampler.start()
+            while self.total_episodes < self.args.max_train_episodes:
+                message = sampler.get_chunk(timeout=self.args.async_get_timeout)
+                transitions = message["transitions"]
+                self.replay_buffer.store_transitions(transitions)
+                for _ in range(len(transitions)):
+                    self._after_env_step()
+
+                self._finish_episodes(message.get("episodes", 0))
+
+                if self.total_steps >= next_sync_step:
+                    sampler.sync_policy(build_policy_state(self.agent_n), self.noise_std)
+                    while next_sync_step <= self.total_steps:
+                        next_sync_step += max(1, int(self.args.policy_sync_interval))
+        finally:
+            sampler.close()
 
     def _run_parallel_rollout(self):
         worker_count = max(2, int(self.args.num_workers))
@@ -228,6 +276,10 @@ class Runner:
 
         if self.args.save_model_freq > 0 and self.total_episodes % self.args.save_model_freq == 0:
             self.save_model()
+
+    def _finish_episodes(self, episode_count):
+        for _ in range(episode_count):
+            self._finish_episode()
 
     def evaluate_policy(self):
         for _ in range(self.args.evaluate_nums):

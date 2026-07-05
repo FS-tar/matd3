@@ -44,6 +44,22 @@ def _get_train_config(parser: argparse.ArgumentParser):
                        help="number of parallel rollout worker processes")
     group.add_argument("--rollout_chunk_size", type=int, default=16,
                        help="number of transitions buffered before batch insertion")
+    group.add_argument("--async_sampling", type=str2bool, default=False,
+                       help="whether use asynchronous rollout workers")
+    group.add_argument("--num_env_workers", type=int, default=None,
+                       help="number of asynchronous environment sampler workers")
+    group.add_argument("--worker_torch_threads", type=int, default=1,
+                       help="torch threads used by each sampler worker")
+    group.add_argument("--torch_threads", type=int, default=0,
+                       help="torch threads used by the main training process; 0 keeps torch default")
+    group.add_argument("--sampler_chunk_size", type=int, default=64,
+                       help="number of transitions a sampler worker sends per queue item")
+    group.add_argument("--sampler_queue_size", type=int, default=64,
+                       help="maximum number of queued sampler chunks")
+    group.add_argument("--policy_sync_interval", type=int, default=500,
+                       help="main-process env steps between policy syncs to sampler workers")
+    group.add_argument("--async_get_timeout", type=float, default=30.0,
+                       help="seconds to wait for an asynchronous sampler chunk")
 
 def _get_env_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("env parameters")
