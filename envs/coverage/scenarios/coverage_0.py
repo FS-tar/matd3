@@ -176,7 +176,7 @@ class Scenario(BaseScenario):
                     rew += self.rew_collision
             
         # 超速惩罚
-        if self.algorithm=='MATD3_speed':
+        if self.algorithm in ('MATD3_speed', 'MAPPO_speed'):
             for ag in world.agents:
                 if ag.state.p_vel[1] > ag.max_angle_speed:
                     rew += self.rew_out_speed
@@ -215,18 +215,18 @@ class Scenario(BaseScenario):
         
         # 障碍物的观测
         info_new = []
-        if self.algorithm == "MATD3_cbf":
+        if self.algorithm in ("MATD3_cbf", "MAPPO_cbf"):
             for obst in world.obstacles:
                 info_new.append(obst.state.p_pos - agent.state.p_pos)
                 info_new.append([obst.size])
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                                info_agents + info_pois), np.concatenate(info_new)]
             
-        elif self.algorithm == "MATD3_speed":
+        elif self.algorithm in ("MATD3_speed", "MAPPO_speed"):
             info_new = [agent.state.p_vel[1], agent.max_angle_speed]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
-        elif self.algorithm == "MATD3_angle":
+        elif self.algorithm in ("MATD3_angle", "MAPPO_angle"):
             info_new = [agent.r_cover, agent.angle_cover]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]

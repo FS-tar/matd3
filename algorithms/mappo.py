@@ -1,0 +1,310 @@
+import copy
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.distributions import Normal
+
+
+LOG_STD_MIN = -5.0
+LOG_STD_MAX = 2.0
+EPS = 1e-6
+
+
+def orthogonal_init(layer, gain=1.0):
+    if isinstance(layer, nn.Linear):
+        nn.init.orthogonal_(layer.weight, gain=gain)
+        nn.init.constant_(layer.bias, 0.0)
+
+
+def mlp(input_dim, hidden_dim, output_dim, output_gain=1.0):
+    return nn.Sequential(
+        nn.Linear(input_dim, hidden_dim),
+        nn.ReLU(),
+        nn.Linear(hidden_dim, hidden_dim),
+        nn.ReLU(),
+        nn.Linear(hidden_dim, output_dim),
+    ).apply(lambda layer: orthogonal_init(layer, output_gain if isinstance(layer, nn.Linear) and layer.out_features == output_dim else 1.0))
+
+
+class RunningMeanStd:
+    def __init__(self, shape):
+        self.mean = np.zeros(shape, dtype=np.float64)
+        self.var = np.ones(shape, dtype=np.float64)
+        self.count = 1e-4
+
+    def update(self, x):
+        x = np.asarray(x, dtype=np.float64)
+        if x.size == 0:
+            return
+        batch_mean = np.mean(x, axis=0)
+        batch_var = np.var(x, axis=0)
+        batch_count = x.shape[0]
+        self._update_from_moments(batch_mean, batch_var, batch_count)
+
+    def normalize(self, x):
+        return np.clip((x - self.mean) / np.sqrt(self.var + 1e-8), -10.0, 10.0)
+
+    def state_dict(self):
+        return {
+            "mean": self.mean.copy(),
+            "var": self.var.copy(),
+            "count": float(self.count),
+        }
+
+    def load_state_dict(self, state):
+        self.mean = np.asarray(state["mean"], dtype=np.float64)
+        self.var = np.asarray(state["var"], dtype=np.float64)
+        self.count = float(state["count"])
+
+    def _update_from_moments(self, batch_mean, batch_var, batch_count):
+        delta = batch_mean - self.mean
+        total_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / total_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m_2 = m_a + m_b + np.square(delta) * self.count * batch_count / total_count
+        self.mean = new_mean
+        self.var = m_2 / total_count
+        self.count = total_count
+
+
+class MAPPOActor(nn.Module):
+    def __init__(self, args):
+        super().__init__()
+        self.algorithm = args.algorithm
+        self.N = args.N
+        self.obs_dim = args.obs_dim_n[0]
+        self.obs_new_dim = args.obs_new_dim_n[0]
+        self.action_dim = args.action_dim_n[0]
+        self.hidden_dim = args.hidden_dim
+        self.max_action = args.max_action
+        self.use_middle = args.algorithm in ("MAPPO_cbf", "MAPPO_speed", "MAPPO_angle")
+        self.use_split = args.algorithm in ("MAPPO", "MAPPO_aaai", "MAPPO_cbf", "MAPPO_speed", "MAPPO_angle")
+
+        if self.use_split:
+            self.base = nn.Sequential(
+                nn.Linear(self.obs_dim + self.N, self.hidden_dim),
+                nn.ReLU(),
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+                nn.ReLU(),
+            )
+            if self.use_middle:
+                self.middle = nn.Sequential(
+                    nn.Linear(self.hidden_dim + self.obs_new_dim, self.hidden_dim),
+                    nn.ReLU(),
+                    nn.Linear(self.hidden_dim, self.hidden_dim),
+                    nn.ReLU(),
+                )
+            self.head = nn.Linear(self.hidden_dim, self.action_dim)
+        else:
+            self.actor = mlp(self.obs_dim + self.N, self.hidden_dim, self.action_dim, output_gain=0.01)
+
+        self.log_std = nn.Parameter(torch.zeros(self.action_dim))
+        self.apply(orthogonal_init)
+        if self.use_split:
+            orthogonal_init(self.head, gain=0.01)
+
+    def forward(self, obs, obs_new, agent_id):
+        one_hot = F.one_hot(agent_id, num_classes=self.N).float()
+        x = torch.cat([obs, one_hot], dim=-1)
+        if self.use_split:
+            features = self.base(x)
+            if self.use_middle:
+                features = self.middle(torch.cat([features, obs_new], dim=-1))
+            mean = self.max_action * torch.tanh(self.head(features))
+        else:
+            mean = self.max_action * torch.tanh(self.actor(x))
+        log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
+        return mean, log_std
+
+
+class MAPPOCritic(nn.Module):
+    def __init__(self, args):
+        super().__init__()
+        self.N = args.N
+        self.obs_dim = args.obs_dim_n[0]
+        self.obs_new_dim = args.obs_new_dim_n[0]
+        input_dim = self.N * (self.obs_dim + self.obs_new_dim)
+        self.net = mlp(input_dim, args.hidden_dim, 1)
+
+    def forward(self, obs, obs_new):
+        batch_size = obs.shape[0]
+        if obs_new.shape[-1] > 0:
+            x = torch.cat([obs.reshape(batch_size, -1), obs_new.reshape(batch_size, -1)], dim=-1)
+        else:
+            x = obs.reshape(batch_size, -1)
+        return self.net(x).squeeze(-1)
+
+
+class MAPPO:
+    def __init__(self, args):
+        self.args = args
+        self.N = args.N
+        self.obs_dim = args.obs_dim_n[0]
+        self.obs_new_dim = args.obs_new_dim_n[0]
+        self.action_dim = args.action_dim_n[0]
+        self.device = args.device
+        self.actor = MAPPOActor(args).to(self.device)
+        self.critic = MAPPOCritic(args).to(self.device)
+        self.optimizer = torch.optim.Adam(
+            list(self.actor.parameters()) + list(self.critic.parameters()),
+            lr=args.lr_a,
+            eps=1e-5,
+        )
+        self.obs_rms = RunningMeanStd((self.obs_dim,))
+        self.obs_new_rms = RunningMeanStd((self.obs_new_dim,)) if self.obs_new_dim > 0 else None
+
+    def state_dict(self):
+        state = {
+            "actor": copy.deepcopy(self.actor.state_dict()),
+            "critic": copy.deepcopy(self.critic.state_dict()),
+            "obs_rms": self.obs_rms.state_dict(),
+            "obs_new_rms": self.obs_new_rms.state_dict() if self.obs_new_rms is not None else None,
+        }
+        return state
+
+    def load_state_dict(self, state):
+        self.actor.load_state_dict(state["actor"])
+        self.critic.load_state_dict(state["critic"])
+        self.obs_rms.load_state_dict(state["obs_rms"])
+        if self.obs_new_rms is not None and state.get("obs_new_rms") is not None:
+            self.obs_new_rms.load_state_dict(state["obs_new_rms"])
+
+    def save_model(self, save_path):
+        torch.save(self.state_dict(), save_path + "/mappo.pth")
+
+    def load_model(self, load_path):
+        self.load_state_dict(torch.load(load_path + "/mappo.pth", map_location=self.device, weights_only=False))
+
+    def update_obs_rms(self, obs, obs_new):
+        self.obs_rms.update(obs.reshape(-1, self.obs_dim))
+        if self.obs_new_rms is not None:
+            self.obs_new_rms.update(obs_new.reshape(-1, self.obs_new_dim))
+
+    def _normalize_obs_np(self, obs, obs_new):
+        obs_norm = self.obs_rms.normalize(obs)
+        if self.obs_new_rms is not None:
+            obs_new_norm = self.obs_new_rms.normalize(obs_new)
+        else:
+            obs_new_norm = obs_new
+        return obs_norm.astype(np.float32), obs_new_norm.astype(np.float32)
+
+    def _normalize_obs_tensor(self, obs, obs_new):
+        obs_mean = torch.tensor(self.obs_rms.mean, dtype=torch.float, device=self.device)
+        obs_std = torch.tensor(np.sqrt(self.obs_rms.var + 1e-8), dtype=torch.float, device=self.device)
+        obs = torch.clamp((obs - obs_mean) / obs_std, -10.0, 10.0)
+        if self.obs_new_rms is not None:
+            obs_new_mean = torch.tensor(self.obs_new_rms.mean, dtype=torch.float, device=self.device)
+            obs_new_std = torch.tensor(np.sqrt(self.obs_new_rms.var + 1e-8), dtype=torch.float, device=self.device)
+            obs_new = torch.clamp((obs_new - obs_new_mean) / obs_new_std, -10.0, 10.0)
+        return obs, obs_new
+
+    def act(self, obs_n, obs_new_n, deterministic=False):
+        obs = np.asarray(obs_n, dtype=np.float32)
+        obs_new = np.asarray(obs_new_n, dtype=np.float32)
+        if obs_new.size == 0:
+            obs_new = np.zeros((self.N, 0), dtype=np.float32)
+        obs, obs_new = self._normalize_obs_np(obs, obs_new)
+
+        obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
+        obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
+        agent_id = torch.arange(self.N, dtype=torch.long, device=self.device)
+        with torch.no_grad():
+            mean, log_std = self.actor(obs_t, obs_new_t, agent_id)
+            std = log_std.exp()
+            dist = Normal(mean, std)
+            if deterministic:
+                action = torch.clamp(mean, -self.args.max_action, self.args.max_action)
+                raw_action = self._atanh(action / self.args.max_action)
+            else:
+                raw_action = dist.rsample()
+                action = self.args.max_action * torch.tanh(raw_action)
+            logprob = self._squashed_logprob(dist, raw_action, action).sum()
+            value = self.critic(obs_t.unsqueeze(0), obs_new_t.unsqueeze(0)).squeeze(0)
+        return action.cpu().numpy(), float(logprob.cpu().item()), float(value.cpu().item())
+
+    def evaluate_actions(self, obs, obs_new, actions):
+        batch_size = obs.shape[0]
+        obs, obs_new = self._normalize_obs_tensor(obs, obs_new)
+        obs_flat = obs.reshape(batch_size * self.N, self.obs_dim)
+        obs_new_flat = obs_new.reshape(batch_size * self.N, self.obs_new_dim)
+        agent_id = torch.arange(self.N, dtype=torch.long, device=self.device).repeat(batch_size)
+        mean, log_std = self.actor(obs_flat, obs_new_flat, agent_id)
+        std = log_std.exp()
+        dist = Normal(mean, std)
+        action_flat = actions.reshape(batch_size * self.N, self.action_dim)
+        raw_action = self._atanh(action_flat / self.args.max_action)
+        logprob = self._squashed_logprob(dist, raw_action, action_flat)
+        logprob = logprob.sum(dim=-1).reshape(batch_size, self.N).sum(dim=-1)
+        entropy = dist.entropy().sum(dim=-1).reshape(batch_size, self.N).sum(dim=-1)
+        value = self.critic(obs, obs_new)
+        return logprob, entropy, value
+
+    def update(self, rollout):
+        obs = rollout["obs"].astype(np.float32)
+        obs_new = rollout["obs_new"].astype(np.float32)
+        actions = rollout["actions"].astype(np.float32)
+        old_logprobs = rollout["logprobs"].astype(np.float32)
+        returns = rollout["returns"].astype(np.float32)
+        advantages = rollout["advantages"].astype(np.float32)
+
+        self.update_obs_rms(obs, obs_new)
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+        obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
+        obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
+        actions_t = torch.tensor(actions, dtype=torch.float, device=self.device)
+        old_logprobs_t = torch.tensor(old_logprobs, dtype=torch.float, device=self.device)
+        returns_t = torch.tensor(returns, dtype=torch.float, device=self.device)
+        advantages_t = torch.tensor(advantages, dtype=torch.float, device=self.device)
+
+        batch_size = obs_t.shape[0]
+        indexes = np.arange(batch_size)
+        metrics = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0}
+        update_count = 0
+
+        for _ in range(self.args.ppo_epochs):
+            np.random.shuffle(indexes)
+            for start in range(0, batch_size, self.args.mini_batch_size):
+                mb_idx = indexes[start:start + self.args.mini_batch_size]
+                new_logprob, entropy, value = self.evaluate_actions(
+                    obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx])
+                log_ratio = new_logprob - old_logprobs_t[mb_idx]
+                ratio = log_ratio.exp()
+
+                pg_loss_1 = -advantages_t[mb_idx] * ratio
+                pg_loss_2 = -advantages_t[mb_idx] * torch.clamp(
+                    ratio, 1 - self.args.clip_coef, 1 + self.args.clip_coef)
+                policy_loss = torch.max(pg_loss_1, pg_loss_2).mean()
+                value_loss = F.mse_loss(value, returns_t[mb_idx])
+                entropy_loss = entropy.mean()
+                loss = policy_loss + self.args.value_coef * value_loss - self.args.entropy_coef * entropy_loss
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(
+                    list(self.actor.parameters()) + list(self.critic.parameters()),
+                    self.args.max_grad_norm,
+                )
+                self.optimizer.step()
+
+                metrics["policy_loss"] += float(policy_loss.detach().cpu().item())
+                metrics["value_loss"] += float(value_loss.detach().cpu().item())
+                metrics["entropy"] += float(entropy_loss.detach().cpu().item())
+                update_count += 1
+
+        if update_count > 0:
+            for key in metrics:
+                metrics[key] /= update_count
+        return metrics
+
+    def _squashed_logprob(self, dist, raw_action, action):
+        logprob = dist.log_prob(raw_action)
+        correction = torch.log(1 - torch.square(action / self.args.max_action) + EPS)
+        return logprob - correction
+
+    def _atanh(self, x):
+        x = torch.clamp(x, -1 + EPS, 1 - EPS)
+        return 0.5 * (torch.log1p(x) - torch.log1p(-x))

@@ -60,6 +60,14 @@ def _get_train_config(parser: argparse.ArgumentParser):
                        help="main-process env steps between policy syncs to sampler workers")
     group.add_argument("--async_get_timeout", type=float, default=30.0,
                        help="seconds to wait for an asynchronous sampler chunk")
+    group.add_argument("--max_train_steps", type=int, default=int(1e7),
+                       help="Maximum number of environment steps for step-based training")
+    group.add_argument("--eval_freq_steps", type=int, default=200000,
+                       help="Evaluate the policy every this many environment steps")
+    group.add_argument("--save_model_freq_steps", type=int, default=1000000,
+                       help="Save the model every this many environment steps")
+    group.add_argument("--rollout_length", type=int, default=256,
+                       help="On-policy rollout length collected by each worker")
 
 def _get_env_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("env parameters")
@@ -134,3 +142,11 @@ def _get_algorithm_config(parser: argparse.ArgumentParser):
     group.add_argument("--policy_noise", type=float, default=0.2, help="Target policy smoothing")
     group.add_argument("--noise_clip", type=float, default=0.2, help="Clip noise")
     group.add_argument("--policy_update_freq", type=int, default=2, help="The frequency of policy updates")
+    # --------------------------------------MAPPO--------------------------------------------------------------------
+    group.add_argument("--gae_lambda", type=float, default=0.95, help="GAE lambda")
+    group.add_argument("--ppo_epochs", type=int, default=5, help="PPO update epochs per rollout")
+    group.add_argument("--mini_batch_size", type=int, default=2048, help="PPO mini-batch size")
+    group.add_argument("--clip_coef", type=float, default=0.2, help="PPO clipping coefficient")
+    group.add_argument("--entropy_coef", type=float, default=0.01, help="Entropy loss coefficient")
+    group.add_argument("--value_coef", type=float, default=0.5, help="Value loss coefficient")
+    group.add_argument("--max_grad_norm", type=float, default=0.5, help="Maximum gradient norm")
