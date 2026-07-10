@@ -52,6 +52,8 @@ def rollout_worker(worker_id, args, conn):
                 "logprobs": [],
                 "rewards": [],
                 "dones": [],
+                "timeouts": [],
+                "timeout_values": [],
                 "values": [],
             }
             episodes = 0
@@ -62,21 +64,30 @@ def rollout_worker(worker_id, args, conn):
                 _, obs_next_n, obs_next_new_n, r_n, done_n, _ = env.step([a.copy() for a in action_n])
 
                 episode_steps += 1
-                done = all(done_n) or episode_steps >= worker_args.episode_limit
+                env_done = all(done_n)
+                timeout = (episode_steps >= worker_args.episode_limit) and not env_done
+                done = env_done or timeout
                 rollout["obs"].append(np.asarray(obs_n, dtype=np.float32))
                 rollout["obs_new"].append(np.asarray(obs_new_n, dtype=np.float32))
                 rollout["actions"].append(np.asarray(action_n, dtype=np.float32))
                 rollout["logprobs"].append(logprob)
                 rollout["rewards"].append(float(r_n[0]))
-                rollout["dones"].append(done)
+                rollout["dones"].append(env_done)
+                rollout["timeouts"].append(timeout)
                 rollout["values"].append(value)
 
                 if done:
+                    if timeout:
+                        _, _, timeout_value = policy.act(obs_next_n, obs_next_new_n, deterministic=True)
+                    else:
+                        timeout_value = 0.0
+                    rollout["timeout_values"].append(float(timeout_value))
                     episodes += 1
                     obs_n, obs_new_n = env.reset()
                     episode_steps = 0
                     last_done = True
                 else:
+                    rollout["timeout_values"].append(0.0)
                     obs_n, obs_new_n = obs_next_n, obs_next_new_n
                     last_done = False
 
@@ -172,6 +183,9 @@ class MAPPOTrainer:
                     self.writer.add_scalar("MAPPO/policy_loss", metrics["policy_loss"], self.total_steps)
                     self.writer.add_scalar("MAPPO/value_loss", metrics["value_loss"], self.total_steps)
                     self.writer.add_scalar("MAPPO/entropy", metrics["entropy"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/approx_kl", metrics["approx_kl"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/clip_fraction", metrics["clip_fraction"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/explained_variance", metrics["explained_variance"], self.total_steps)
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
         except Exception as exc:
@@ -212,6 +226,8 @@ class MAPPOTrainer:
     def prepare_batch(self, rollouts):
         rewards = np.asarray([rollout["rewards"] for rollout in rollouts], dtype=np.float32)
         dones = np.asarray([rollout["dones"] for rollout in rollouts], dtype=np.float32)
+        timeouts = np.asarray([rollout["timeouts"] for rollout in rollouts], dtype=np.float32)
+        timeout_values = np.asarray([rollout["timeout_values"] for rollout in rollouts], dtype=np.float32)
         values = np.asarray([rollout["values"] for rollout in rollouts], dtype=np.float32)
         next_values = np.asarray([rollout["next_value"] for rollout in rollouts], dtype=np.float32)
         advantages = np.zeros_like(rewards, dtype=np.float32)
@@ -222,9 +238,11 @@ class MAPPOTrainer:
                 next_value = next_values
             else:
                 next_value = values[:, step + 1]
+            next_value = np.where(timeouts[:, step] > 0.0, timeout_values[:, step], next_value)
             next_non_terminal = 1.0 - dones[:, step]
+            next_advantage_mask = 1.0 - np.maximum(dones[:, step], timeouts[:, step])
             delta = rewards[:, step] + self.args.gamma * next_value * next_non_terminal - values[:, step]
-            last_gae = delta + self.args.gamma * self.args.gae_lambda * next_non_terminal * last_gae
+            last_gae = delta + self.args.gamma * self.args.gae_lambda * next_advantage_mask * last_gae
             advantages[:, step] = last_gae
 
         returns = advantages + values
@@ -233,6 +251,7 @@ class MAPPOTrainer:
             "obs_new": np.concatenate([rollout["obs_new"] for rollout in rollouts], axis=0),
             "actions": np.concatenate([rollout["actions"] for rollout in rollouts], axis=0),
             "logprobs": np.concatenate([rollout["logprobs"] for rollout in rollouts], axis=0),
+            "values": values.reshape(-1),
             "advantages": advantages.reshape(-1),
             "returns": returns.reshape(-1),
         }

@@ -12,6 +12,13 @@ LOG_STD_MAX = 2.0
 EPS = 1e-6
 
 
+def explained_variance(y_pred, y_true):
+    y_true_var = np.var(y_true)
+    if y_true_var < 1e-8:
+        return 0.0
+    return float(1.0 - np.var(y_true - y_pred) / y_true_var)
+
+
 def orthogonal_init(layer, gain=1.0):
     if isinstance(layer, nn.Linear):
         nn.init.orthogonal_(layer.weight, gain=gain)
@@ -68,6 +75,21 @@ class RunningMeanStd:
         self.mean = new_mean
         self.var = m_2 / total_count
         self.count = total_count
+
+
+class ValueNorm(RunningMeanStd):
+    def __init__(self):
+        super().__init__(())
+
+    def normalize_tensor(self, x):
+        mean = torch.tensor(self.mean, dtype=torch.float, device=x.device)
+        std = torch.tensor(np.sqrt(self.var + 1e-8), dtype=torch.float, device=x.device)
+        return torch.clamp((x - mean) / std, -10.0, 10.0)
+
+    def denormalize_tensor(self, x):
+        mean = torch.tensor(self.mean, dtype=torch.float, device=x.device)
+        std = torch.tensor(np.sqrt(self.var + 1e-8), dtype=torch.float, device=x.device)
+        return x * std + mean
 
 
 class MAPPOActor(nn.Module):
@@ -148,13 +170,11 @@ class MAPPO:
         self.device = args.device
         self.actor = MAPPOActor(args).to(self.device)
         self.critic = MAPPOCritic(args).to(self.device)
-        self.optimizer = torch.optim.Adam(
-            list(self.actor.parameters()) + list(self.critic.parameters()),
-            lr=args.lr_a,
-            eps=1e-5,
-        )
+        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=args.lr_a, eps=1e-5)
+        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=args.lr_c, eps=1e-5)
         self.obs_rms = RunningMeanStd((self.obs_dim,))
         self.obs_new_rms = RunningMeanStd((self.obs_new_dim,)) if self.obs_new_dim > 0 else None
+        self.value_rms = ValueNorm()
 
     def state_dict(self):
         state = {
@@ -162,6 +182,7 @@ class MAPPO:
             "critic": copy.deepcopy(self.critic.state_dict()),
             "obs_rms": self.obs_rms.state_dict(),
             "obs_new_rms": self.obs_new_rms.state_dict() if self.obs_new_rms is not None else None,
+            "value_rms": self.value_rms.state_dict(),
         }
         return state
 
@@ -171,6 +192,8 @@ class MAPPO:
         self.obs_rms.load_state_dict(state["obs_rms"])
         if self.obs_new_rms is not None and state.get("obs_new_rms") is not None:
             self.obs_new_rms.load_state_dict(state["obs_new_rms"])
+        if state.get("value_rms") is not None:
+            self.value_rms.load_state_dict(state["value_rms"])
 
     def save_model(self, save_path):
         torch.save(self.state_dict(), save_path + "/mappo.pth")
@@ -223,6 +246,7 @@ class MAPPO:
                 action = self.args.max_action * torch.tanh(raw_action)
             logprob = self._squashed_logprob(dist, raw_action, action).sum()
             value = self.critic(obs_t.unsqueeze(0), obs_new_t.unsqueeze(0)).squeeze(0)
+            value = self.value_rms.denormalize_tensor(value)
         return action.cpu().numpy(), float(logprob.cpu().item()), float(value.cpu().item())
 
     def evaluate_actions(self, obs, obs_new, actions):
@@ -247,22 +271,34 @@ class MAPPO:
         obs_new = rollout["obs_new"].astype(np.float32)
         actions = rollout["actions"].astype(np.float32)
         old_logprobs = rollout["logprobs"].astype(np.float32)
+        old_values = rollout["values"].astype(np.float32)
         returns = rollout["returns"].astype(np.float32)
         advantages = rollout["advantages"].astype(np.float32)
 
         self.update_obs_rms(obs, obs_new)
+        self.value_rms.update(returns)
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
         obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
         actions_t = torch.tensor(actions, dtype=torch.float, device=self.device)
         old_logprobs_t = torch.tensor(old_logprobs, dtype=torch.float, device=self.device)
+        old_values_t = torch.tensor(old_values, dtype=torch.float, device=self.device)
         returns_t = torch.tensor(returns, dtype=torch.float, device=self.device)
+        normalized_returns_t = self.value_rms.normalize_tensor(returns_t)
+        normalized_old_values_t = self.value_rms.normalize_tensor(old_values_t)
         advantages_t = torch.tensor(advantages, dtype=torch.float, device=self.device)
 
         batch_size = obs_t.shape[0]
         indexes = np.arange(batch_size)
-        metrics = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0}
+        metrics = {
+            "policy_loss": 0.0,
+            "value_loss": 0.0,
+            "entropy": 0.0,
+            "approx_kl": 0.0,
+            "clip_fraction": 0.0,
+            "explained_variance": 0.0,
+        }
         update_count = 0
 
         for _ in range(self.args.ppo_epochs):
@@ -278,27 +314,57 @@ class MAPPO:
                 pg_loss_2 = -advantages_t[mb_idx] * torch.clamp(
                     ratio, 1 - self.args.clip_coef, 1 + self.args.clip_coef)
                 policy_loss = torch.max(pg_loss_1, pg_loss_2).mean()
-                value_loss = F.mse_loss(value, returns_t[mb_idx])
-                entropy_loss = entropy.mean()
-                loss = policy_loss + self.args.value_coef * value_loss - self.args.entropy_coef * entropy_loss
-
-                self.optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(
-                    list(self.actor.parameters()) + list(self.critic.parameters()),
-                    self.args.max_grad_norm,
+                value_pred_clipped = normalized_old_values_t[mb_idx] + torch.clamp(
+                    value - normalized_old_values_t[mb_idx],
+                    -self.args.value_clip_coef,
+                    self.args.value_clip_coef,
                 )
-                self.optimizer.step()
+                value_loss_unclipped = torch.square(value - normalized_returns_t[mb_idx])
+                value_loss_clipped = torch.square(value_pred_clipped - normalized_returns_t[mb_idx])
+                if self.args.use_value_clip:
+                    value_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).mean()
+                else:
+                    value_loss = 0.5 * value_loss_unclipped.mean()
+                entropy_loss = entropy.mean()
+
+                actor_loss = policy_loss - self.args.entropy_coef * entropy_loss
+                critic_loss = self.args.value_coef * value_loss
+
+                self.actor_optimizer.zero_grad()
+                actor_loss.backward()
+                if self.args.use_grad_clip:
+                    nn.utils.clip_grad_norm_(self.actor.parameters(), self.args.max_grad_norm)
+                self.actor_optimizer.step()
+
+                self.critic_optimizer.zero_grad()
+                critic_loss.backward()
+                if self.args.use_grad_clip:
+                    nn.utils.clip_grad_norm_(self.critic.parameters(), self.args.max_grad_norm)
+                self.critic_optimizer.step()
+
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1) - log_ratio).mean()
+                    clip_fraction = (torch.abs(ratio - 1.0) > self.args.clip_coef).float().mean()
 
                 metrics["policy_loss"] += float(policy_loss.detach().cpu().item())
                 metrics["value_loss"] += float(value_loss.detach().cpu().item())
                 metrics["entropy"] += float(entropy_loss.detach().cpu().item())
+                metrics["approx_kl"] += float(approx_kl.detach().cpu().item())
+                metrics["clip_fraction"] += float(clip_fraction.detach().cpu().item())
                 update_count += 1
 
         if update_count > 0:
             for key in metrics:
                 metrics[key] /= update_count
+        with torch.no_grad():
+            value_pred = self.evaluate_values(obs_t, obs_new_t)
+            value_pred = self.value_rms.denormalize_tensor(value_pred).detach().cpu().numpy()
+        metrics["explained_variance"] = explained_variance(value_pred, returns)
         return metrics
+
+    def evaluate_values(self, obs, obs_new):
+        obs, obs_new = self._normalize_obs_tensor(obs, obs_new)
+        return self.critic(obs, obs_new)
 
     def _squashed_logprob(self, dist, raw_action, action):
         logprob = dist.log_prob(raw_action)

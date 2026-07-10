@@ -149,4 +149,6 @@ def _get_algorithm_config(parser: argparse.ArgumentParser):
     group.add_argument("--clip_coef", type=float, default=0.2, help="PPO clipping coefficient")
     group.add_argument("--entropy_coef", type=float, default=0.01, help="Entropy loss coefficient")
     group.add_argument("--value_coef", type=float, default=0.5, help="Value loss coefficient")
+    group.add_argument("--use_value_clip", type=str2bool, default=True, help="Whether to clip PPO value updates")
+    group.add_argument("--value_clip_coef", type=float, default=0.2, help="PPO value clipping coefficient")
     group.add_argument("--max_grad_norm", type=float, default=0.5, help="Maximum gradient norm")
