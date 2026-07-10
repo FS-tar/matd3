@@ -1,6 +1,5 @@
 import math
 import numpy as np
-import sympy as sp
 import operator
 
 
@@ -24,23 +23,24 @@ def find_circle_intersections(x1, y1, r1, x2, y2, r2):
     """
     求两个圆的交点坐标，圆1：圆心(x1,y1),半径r1；圆1：圆心(x2,y2),半径r2
     """
-    # 定义变量
-    x, y = sp.symbols('x y')
+    p1 = np.array([x1, y1], dtype=np.float64)
+    p2 = np.array([x2, y2], dtype=np.float64)
+    d = np.linalg.norm(p2 - p1)
+    if d <= 1e-12 or d > r1 + r2 or d < abs(r1 - r2):
+        return []
 
-    # 定义两个圆的方程
-    eq1 = (x - x1) ** 2 + (y - y1) ** 2 - r1 ** 2
-    eq2 = (x - x2) ** 2 + (y - y2) ** 2 - r2 ** 2
+    a = (r1 ** 2 - r2 ** 2 + d ** 2) / (2 * d)
+    h_sq = r1 ** 2 - a ** 2
+    if h_sq < -1e-12:
+        return []
 
-    # 求解方程组
-    solutions = sp.solve((eq1 - eq2, eq1), (x, y))
-
-    # 检查是否有实数解，并返回交点坐标
-    real_solutions = []
-    for sol in solutions:
-        if sol[0].is_real and sol[1].is_real:
-            real_solutions.append((sol[0].evalf(), sol[1].evalf()))
-
-    return real_solutions
+    h = math.sqrt(max(h_sq, 0.0))
+    direction = (p2 - p1) / d
+    base = p1 + a * direction
+    offset = h * np.array([-direction[1], direction[0]])
+    if h <= 1e-12:
+        return [base]
+    return [base + offset, base - offset]
 
 
 def eva_cost(R_pos, head_angle, T_pos):
@@ -74,7 +74,11 @@ def time_cost(agent, poi, obstacle):
     RT = poi.state.p_pos - agent.state.p_pos
     v_min, w_max = agent.min_speed, agent.max_angle_speed
     r = v_min / w_max
-    delta = np.arccos((RR_[0] * RT[0] - RR_[1] * RT[1]) / (np.linalg.norm(RR_) * np.linalg.norm(RT)))
+    rt_norm = np.linalg.norm(RT)
+    if rt_norm <= 1e-12:
+        return 0.0
+    delta_cos = (RR_[0] * RT[0] - RR_[1] * RT[1]) / (np.linalg.norm(RR_) * rt_norm)
+    delta = np.arccos(np.clip(delta_cos, -1.0, 1.0))
     center1 = np.array([r * math.sin(theta), -r * math.cos(theta)]) + agent.state.p_pos
     center2 = np.array([-r * math.sin(theta), r * math.cos(theta)]) + agent.state.p_pos
 
@@ -100,6 +104,8 @@ def time_cost(agent, poi, obstacle):
                 O_lr = sol - O1
                 if cross_product(OR, O_lr) > 0:
                     O3 = sol
+            if O3 is None:
+                return dis2o1 / max(v_min, 1e-12)
             pos_B = np.array((O3 + O1) / 2, dtype=np.float64)
             alpha = 2 * math.asin(np.linalg.norm(pos_B - agent.state.p_pos) / (2 * r))
             beta = 2 * math.pi - 2 * np.arcsin((np.linalg.norm(pos_B - poi.state.p_pos)) / (2 * r))

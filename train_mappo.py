@@ -239,7 +239,7 @@ class MAPPOTrainer:
             for step in range(self.args.episode_limit):
                 action_n, _, _ = self.policy.act(obs_n, obs_new_n, deterministic=True)
                 _, obs_next_n, obs_next_new_n, r_n, done_n, _ = self.env_evaluate.step([a.copy() for a in action_n])
-                rew += sum(r_n)
+                rew += float(r_n[0])
                 obs_n = obs_next_n
                 obs_new_n = obs_next_new_n
                 if self.env_evaluate.world.collision:
