@@ -27,7 +27,7 @@ class Runner:
         self.args.N = args.agent_num  # The number of agents
         self.args.obs_dim_n = [self.env.observation_space[i].shape[0] for i in range(self.args.N)]  # obs dimensions
         self.args.obs_new_dim_n = [self.env.observation_new_space[i].shape[0] for i in range(self.args.N)]
-        self.args.action_dim_n = [self.env.action_space[i].n for i in range(self.args.N)]  # actions dimensions
+        self.args.action_dim_n = [self._action_dim(self.env.action_space[i]) for i in range(self.args.N)]  # actions dimensions
         print("observation_space=", self.env.observation_space)
         print("obs_dim_n={}".format(self.args.obs_dim_n))
         print("obs_new_dim_n={}".format(self.args.obs_new_dim_n))
@@ -78,6 +78,12 @@ class Runner:
 
         # tensorboard
         self.writer = None
+
+    @staticmethod
+    def _action_dim(action_space):
+        if hasattr(action_space, "shape") and action_space.shape:
+            return int(action_space.shape[0])
+        return int(action_space.n)
 
     def run(self, ):
         self.create_dir()
