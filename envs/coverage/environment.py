@@ -33,7 +33,7 @@ class MultiAgentEnv(gym.Env):
         self.info_callback = info_callback
         self.done_callback = done_callback
         # environment parameters
-        self.discrete_action_space = True
+        self.discrete_action_space = False
         # if true, action is a number 0...N, otherwise action is a one-hot N-dimensional vector
         self.discrete_action_input = False
         # if true, even the action is continuous, action will be performed discretely
@@ -54,7 +54,12 @@ class MultiAgentEnv(gym.Env):
             total_action_space = []
             # physical action space
 
-            u_action_space = spaces.Discrete(world.dim_p)
+            u_action_space = spaces.Box(
+                low=-self.world.arglist.max_action,
+                high=self.world.arglist.max_action,
+                shape=(world.dim_p,),
+                dtype=np.float32,
+            )
             if agent.movable:
                 total_action_space.append(u_action_space)
             # communication action space
@@ -418,32 +423,35 @@ class BatchMultiAgentEnv(gym.Env):
     def observation_space(self):
         return self.env_batch[0].observation_space
 
-    def step(self, action_n, time):
-        print("ba_step")
+    def step(self, action_n):
         obs_n = []
+        obs_n_new = []
         reward_n = []
         done_n = []
-        info_n = {'n': []}
+        solve_flags = []
         i = 0
         for env in self.env_batch:
-            obs, reward, done, _ = env.step(action_n[i:(i + env.n)], time)
+            _, obs, obs_new, reward, done, solve_flag = env.step(action_n[i:(i + env.n)])
             i += env.n
             obs_n += obs
+            obs_n_new += obs_new
             # reward = [r / len(self.env_batch) for r in reward]
             reward_n += reward
             done_n += done
-        return obs_n, reward_n, done_n, info_n
+            solve_flags.append(solve_flag)
+        return action_n, obs_n, obs_n_new, reward_n, done_n, any(solve_flags)
 
     def reset(self):
-        print("bat_reset")
         obs_n = []
+        obs_n_new = []
         for env in self.env_batch:
-            obs_n += env.reset()
-        return obs_n
+            obs, obs_new = env.reset()
+            obs_n += obs
+            obs_n_new += obs_new
+        return obs_n, obs_n_new
 
     # render environment
     def render(self, mode='human', close=True):
-        print("bat_render")
         results_n = []
         for env in self.env_batch:
             results_n += env.render(mode, close)

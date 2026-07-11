@@ -96,15 +96,15 @@ def _get_env_config(parser: argparse.ArgumentParser):
     group.add_argument("--obstacle_size_small", type=float, default=0.04, help="obstacle size of small")
     group.add_argument("--obstacle_size_large", type=float, default=0.08, help="obstacle size of large")
     group.add_argument("--transmittance", type=float, default=0.0, help="obstacle transmittance,""在这里设置是对所有障碍物统一进行设置")
-    group.add_argument("--collision_flag", type=bool, default=False, help="碰撞之后覆盖的点不计算在内")
+    group.add_argument("--collision_flag", type=str2bool, default=False, help="碰撞之后覆盖的点不计算在内")
 
     # poi target parameters
     group.add_argument("--poi_num", type=int, default=20, help="number of pois")
     group.add_argument("--poi_m_energy", type=int, default=3, help="poi max energy")
 
     # CBF
-    group.add_argument("--safe_control", type=bool, default=False, help="adopt the CBF")
-    group.add_argument("--border_CBF", type=bool, default=False, help="adopt the CBF")
+    group.add_argument("--safe_control", type=str2bool, default=False, help="adopt the CBF")
+    group.add_argument("--border_CBF", type=str2bool, default=False, help="adopt the CBF")
 
 
 def _get_reward_config(parser: argparse.ArgumentParser):
@@ -133,13 +133,13 @@ def _get_algorithm_config(parser: argparse.ArgumentParser):
     group.add_argument("--noise_std_min", type=float, default=0.05, help="The std of Gaussian noise for exploration")
     group.add_argument("--noise_decay_steps", type=float, default=5e6,
                        help="How many steps before the noise_std decays to the minimum")
-    group.add_argument("--use_noise_decay", type=bool, default=True, help="Whether to decay the noise_std")
+    group.add_argument("--use_noise_decay", type=str2bool, default=True, help="Whether to decay the noise_std")
     group.add_argument("--lr_a", type=float, default=5e-4, help="Learning rate of actor")
     group.add_argument("--lr_c", type=float, default=5e-4, help="Learning rate of critic")
     group.add_argument("--gamma", type=float, default=0.95, help="Discount factor")
     group.add_argument("--tau", type=float, default=0.01, help="Softly update the target network")
-    group.add_argument("--use_orthogonal_init", type=bool, default=True, help="Orthogonal initialization")
-    group.add_argument("--use_grad_clip", type=bool, default=True, help="Gradient clip")
+    group.add_argument("--use_orthogonal_init", type=str2bool, default=True, help="Orthogonal initialization")
+    group.add_argument("--use_grad_clip", type=str2bool, default=True, help="Gradient clip")
     # --------------------------------------MATD3--------------------------------------------------------------------
     group.add_argument("--policy_noise", type=float, default=0.2, help="Target policy smoothing")
     group.add_argument("--noise_clip", type=float, default=0.2, help="Clip noise")

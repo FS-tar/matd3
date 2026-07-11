@@ -136,7 +136,7 @@ class MAPPOActor(nn.Module):
             input_dim = self.obs_dim + self.N
             if self.use_constraint_obs:
                 input_dim += self.obs_new_dim
-            self.actor = mlp(input_dim, self.hidden_dim, self.action_dim, output_gain=0.01)
+            self.actor = mlp(input_dim, self.hidden_dim, self.action_dim, output_gain=self.actor_output_gain)
 
         self.log_std = nn.Parameter(torch.zeros(self.action_dim))
         self.apply(orthogonal_init)
