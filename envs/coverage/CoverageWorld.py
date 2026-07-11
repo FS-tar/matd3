@@ -73,7 +73,7 @@ class CoverageWorld(World):
                     break
         
         # 检查最大角速速度
-        if self.arglist.algorithm == "MATD3_speed":
+        if str(self.arglist.algorithm).endswith("_speed"):
             for i, ag in enumerate(self.agents):
                 if self.collision or self.out_speed:
                     break

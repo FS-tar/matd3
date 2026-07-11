@@ -10,6 +10,16 @@ from torch.distributions import Normal
 LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
+CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle")
+
+
+def has_constraint_layer(algorithm):
+    return str(algorithm).endswith(CONSTRAINT_SUFFIXES)
+
+
+def is_aaai_algorithm(algorithm):
+    algorithm = str(algorithm)
+    return algorithm == "MAPPO_aaai" or algorithm.startswith("MAPPO_aaai_")
 
 
 def explained_variance(y_pred, y_true):
@@ -102,8 +112,9 @@ class MAPPOActor(nn.Module):
         self.action_dim = args.action_dim_n[0]
         self.hidden_dim = args.hidden_dim
         self.max_action = args.max_action
-        self.use_middle = args.algorithm in ("MAPPO_cbf", "MAPPO_speed", "MAPPO_angle")
-        self.use_split = args.algorithm in ("MAPPO", "MAPPO_aaai", "MAPPO_cbf", "MAPPO_speed", "MAPPO_angle")
+        self.use_split = is_aaai_algorithm(args.algorithm)
+        self.use_middle = self.use_split and has_constraint_layer(args.algorithm)
+        self.use_constraint_obs = has_constraint_layer(args.algorithm)
 
         if self.use_split:
             self.base = nn.Sequential(
@@ -121,12 +132,23 @@ class MAPPOActor(nn.Module):
                 )
             self.head = nn.Linear(self.hidden_dim, self.action_dim)
         else:
-            self.actor = mlp(self.obs_dim + self.N, self.hidden_dim, self.action_dim, output_gain=0.01)
+            input_dim = self.obs_dim + self.N
+            if self.use_constraint_obs:
+                input_dim += self.obs_new_dim
+            self.actor = mlp(input_dim, self.hidden_dim, self.action_dim, output_gain=0.01)
 
         self.log_std = nn.Parameter(torch.zeros(self.action_dim))
         self.apply(orthogonal_init)
         if self.use_split:
             orthogonal_init(self.head, gain=0.01)
+        if self.use_middle:
+            self.freeze_base_head()
+
+    def freeze_base_head(self):
+        for module in (self.base, self.head):
+            for param in module.parameters():
+                param.requires_grad = False
+        self.log_std.requires_grad = False
 
     def forward(self, obs, obs_new, agent_id):
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
@@ -137,6 +159,8 @@ class MAPPOActor(nn.Module):
                 features = self.middle(torch.cat([features, obs_new], dim=-1))
             mean = self.max_action * torch.tanh(self.head(features))
         else:
+            if self.use_constraint_obs:
+                x = torch.cat([x, obs_new], dim=-1)
             mean = self.max_action * torch.tanh(self.actor(x))
         log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
         return mean, log_std
@@ -170,7 +194,8 @@ class MAPPO:
         self.device = args.device
         self.actor = MAPPOActor(args).to(self.device)
         self.critic = MAPPOCritic(args).to(self.device)
-        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=args.lr_a, eps=1e-5)
+        actor_params = [param for param in self.actor.parameters() if param.requires_grad]
+        self.actor_optimizer = torch.optim.Adam(actor_params, lr=args.lr_a, eps=1e-5)
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=args.lr_c, eps=1e-5)
         self.obs_rms = RunningMeanStd((self.obs_dim,))
         self.obs_new_rms = RunningMeanStd((self.obs_new_dim,)) if self.obs_new_dim > 0 else None
@@ -200,6 +225,17 @@ class MAPPO:
 
     def load_model(self, load_path):
         self.load_state_dict(torch.load(load_path + "/mappo.pth", map_location=self.device, weights_only=False))
+
+    def load_aaai_backbone(self, load_path):
+        state = torch.load(load_path + "/mappo.pth", map_location=self.device, weights_only=False)
+        actor_state = state["actor"]
+        own_state = self.actor.state_dict()
+        loadable_actor_state = {
+            key: value for key, value in actor_state.items()
+            if key in own_state and own_state[key].shape == value.shape
+        }
+        self.actor.load_state_dict(loadable_actor_state, strict=False)
+        self.obs_rms.load_state_dict(state["obs_rms"])
 
     def update_obs_rms(self, obs, obs_new):
         self.obs_rms.update(obs.reshape(-1, self.obs_dim))
