@@ -8,13 +8,16 @@ set -euo pipefail
 #   bash scripts/train_mappo_aaai_constraints.sh
 #
 # Optional environment variables:
-#   COMMON_ARGS              Shared args for MAPPO_aaai and constraints.
-#   CONSTRAINT_COMMON_ARGS   Args for constraint runs. Defaults to COMMON_ARGS.
-#   ACTOR_OUTPUT_GAIN        MAPPO actor output gain. Defaults to 0.01.
-#   TRAIN_BASE               true/false. If false, set AAAI_BASE_PATH or use latest checkpoint.
-#   AAAI_BASE_PATH           Existing MAPPO_aaai model directory containing mappo.pth.
-#   LOG_ROOT                 Directory for tee logs.
-#   CONSTRAINTS              Space-separated suffixes. Defaults to "cbf speed angle".
+#   BASE_COMMON_ARGS     Args for MAPPO_aaai. Defaults to obstacle_num=0.
+#   CBF_COMMON_ARGS      Args for MAPPO_aaai_cbf. Defaults to obstacle_num=3.
+#   SPEED_COMMON_ARGS    Args for MAPPO_aaai_speed. Defaults to obstacle_num=0.
+#   ANGLE_COMMON_ARGS    Args for MAPPO_aaai_angle. Defaults to obstacle_num=0.
+#   COMMON_ARGS          Backward-compatible fallback for all arg groups.
+#   ACTOR_OUTPUT_GAIN    MAPPO actor output gain. Defaults to 0.01.
+#   TRAIN_BASE           true/false. If false, set AAAI_BASE_PATH or use latest checkpoint.
+#   AAAI_BASE_PATH       Existing MAPPO_aaai model directory containing mappo.pth.
+#   LOG_ROOT             Directory for tee logs.
+#   CONSTRAINTS          Space-separated suffixes. Defaults to "cbf speed angle".
 
 cd "$(dirname "$0")/.."
 
@@ -23,8 +26,7 @@ TRAIN_BASE="${TRAIN_BASE:-true}"
 CONSTRAINTS="${CONSTRAINTS:-cbf speed angle}"
 LOG_ROOT="${LOG_ROOT:-logs/mappo_aaai_constraints_$(date +%m%d_%H%M%S)}"
 
-DEFAULT_COMMON_ARGS="\
---obstacle_num 0 \
+DEFAULT_SHARED_ARGS="\
 --max_train_steps 10000000 \
 --eval_freq_steps 200000 \
 --save_model_freq_steps 1000000 \
@@ -36,8 +38,15 @@ DEFAULT_COMMON_ARGS="\
 --lr_c 5e-4 \
 --worker_torch_threads 1"
 
-COMMON_ARGS="${COMMON_ARGS:-$DEFAULT_COMMON_ARGS}"
-CONSTRAINT_COMMON_ARGS="${CONSTRAINT_COMMON_ARGS:-$COMMON_ARGS}"
+DEFAULT_BASE_ARGS="--obstacle_num 0 ${DEFAULT_SHARED_ARGS}"
+DEFAULT_CBF_ARGS="--obstacle_num 3 ${DEFAULT_SHARED_ARGS}"
+DEFAULT_SPEED_ARGS="--obstacle_num 0 ${DEFAULT_SHARED_ARGS}"
+DEFAULT_ANGLE_ARGS="--obstacle_num 0 ${DEFAULT_SHARED_ARGS}"
+
+BASE_COMMON_ARGS="${BASE_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_BASE_ARGS}}"
+CBF_COMMON_ARGS="${CBF_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_CBF_ARGS}}"
+SPEED_COMMON_ARGS="${SPEED_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_SPEED_ARGS}}"
+ANGLE_COMMON_ARGS="${ANGLE_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_ANGLE_ARGS}}"
 
 mkdir -p "$LOG_ROOT"
 
@@ -63,19 +72,20 @@ latest_mappo_aaai_checkpoint() {
 echo "Repository: $(pwd)"
 echo "Actor output gain: ${ACTOR_OUTPUT_GAIN}"
 echo "Train base MAPPO_aaai: ${TRAIN_BASE}"
-echo "Common args: ${COMMON_ARGS}"
-echo "Constraint args: ${CONSTRAINT_COMMON_ARGS}"
+echo "Base args: ${BASE_COMMON_ARGS}"
+echo "CBF args: ${CBF_COMMON_ARGS}"
+echo "Speed args: ${SPEED_COMMON_ARGS}"
+echo "Angle args: ${ANGLE_COMMON_ARGS}"
 echo "Constraints: ${CONSTRAINTS}"
 echo "Log root: ${LOG_ROOT}"
 
-COMMON_ARGS_ARRAY=($COMMON_ARGS)
-CONSTRAINT_ARGS_ARRAY=($CONSTRAINT_COMMON_ARGS)
+BASE_ARGS_ARRAY=($BASE_COMMON_ARGS)
 
 if [[ "$TRAIN_BASE" == "true" || "$TRAIN_BASE" == "1" || "$TRAIN_BASE" == "yes" ]]; then
     run_with_log "MAPPO_aaai" \
         python train_mappo_aaai.py \
         --algorithm MAPPO_aaai \
-        "${COMMON_ARGS_ARRAY[@]}" \
+        "${BASE_ARGS_ARRAY[@]}" \
         --actor_output_gain "$ACTOR_OUTPUT_GAIN"
 
     AAAI_BASE_PATH="$(latest_mappo_aaai_checkpoint)"
@@ -93,6 +103,22 @@ echo "Using MAPPO_aaai checkpoint: ${AAAI_BASE_PATH}"
 
 for suffix in $CONSTRAINTS; do
     algorithm="MAPPO_aaai_${suffix}"
+    case "$suffix" in
+        cbf)
+            CONSTRAINT_ARGS_ARRAY=($CBF_COMMON_ARGS)
+            ;;
+        speed)
+            CONSTRAINT_ARGS_ARRAY=($SPEED_COMMON_ARGS)
+            ;;
+        angle)
+            CONSTRAINT_ARGS_ARRAY=($ANGLE_COMMON_ARGS)
+            ;;
+        *)
+            echo "ERROR: Unsupported constraint suffix '${suffix}'. Use cbf, speed, or angle." >&2
+            exit 1
+            ;;
+    esac
+
     run_with_log "$algorithm" \
         python train_mappo_aaai.py \
         --algorithm "$algorithm" \
