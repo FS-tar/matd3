@@ -112,6 +112,7 @@ class MAPPOActor(nn.Module):
         self.action_dim = args.action_dim_n[0]
         self.hidden_dim = args.hidden_dim
         self.max_action = args.max_action
+        self.actor_output_gain = getattr(args, "actor_output_gain", 0.1)
         self.use_split = is_aaai_algorithm(args.algorithm)
         self.use_middle = self.use_split and has_constraint_layer(args.algorithm)
         self.use_constraint_obs = has_constraint_layer(args.algorithm)
@@ -140,7 +141,10 @@ class MAPPOActor(nn.Module):
         self.log_std = nn.Parameter(torch.zeros(self.action_dim))
         self.apply(orthogonal_init)
         if self.use_split:
-            orthogonal_init(self.head, gain=0.01)
+            orthogonal_init(self.head, gain=self.actor_output_gain)
+        else:
+            actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
+            orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
         if self.use_middle:
             self.freeze_base_head()
 

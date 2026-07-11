@@ -127,6 +127,8 @@ def _get_algorithm_config(parser: argparse.ArgumentParser):
     group.add_argument("--batch_size", type=int, default=1024, help="Batch size")
     group.add_argument("--hidden_dim", type=int, default=128,
                        help="The number of neurons in hidden layers of the neural network")
+    group.add_argument("--actor_output_gain", type=float, default=0.1,
+                       help="Output layer initialization gain for MAPPO actor")
     group.add_argument("--noise_std_init", type=float, default=0.2, help="The std of Gaussian noise for exploration")
     group.add_argument("--noise_std_min", type=float, default=0.05, help="The std of Gaussian noise for exploration")
     group.add_argument("--noise_decay_steps", type=float, default=5e6,
