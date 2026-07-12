@@ -7,6 +7,13 @@ if __name__ == '__main__':
     mp.freeze_support()
     run_mappo_training(
         default_algorithm="MAPPO_aaai",
-        allowed_algorithms=("MAPPO_aaai", "MAPPO_aaai_cbf", "MAPPO_aaai_speed", "MAPPO_aaai_angle"),
+        allowed_algorithms=(
+            "MAPPO_aaai",
+            "MAPPO_aaai_cbf",
+            "MAPPO_aaai_speed",
+            "MAPPO_aaai_angle",
+            "MAPPO_aaai_speed_head",
+            "MAPPO_aaai_angle_head",
+        ),
         require_constraint_checkpoint=True,
     )

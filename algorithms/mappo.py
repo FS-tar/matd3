@@ -10,11 +10,15 @@ from torch.distributions import Normal
 LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
-CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle")
+CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
 
 def has_constraint_layer(algorithm):
     return str(algorithm).endswith(CONSTRAINT_SUFFIXES)
+
+
+def trains_constraint_head(algorithm):
+    return str(algorithm).endswith(("_speed_head", "_angle_head"))
 
 
 def is_aaai_algorithm(algorithm):
@@ -146,11 +150,13 @@ class MAPPOActor(nn.Module):
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
             orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
         if self.use_middle:
-            self.freeze_base_head()
+            self.freeze_constraint_backbone()
 
-    def freeze_base_head(self):
-        for module in (self.base, self.head):
-            for param in module.parameters():
+    def freeze_constraint_backbone(self):
+        for param in self.base.parameters():
+            param.requires_grad = False
+        if not trains_constraint_head(self.algorithm):
+            for param in self.head.parameters():
                 param.requires_grad = False
         self.log_std.requires_grad = False
 

@@ -25,7 +25,12 @@ def set_torch_threads(num_threads):
 
 def is_aaai_constraint_algorithm(algorithm):
     algorithm = str(algorithm)
-    return algorithm.startswith("MAPPO_aaai_") and algorithm.endswith(("_cbf", "_speed", "_angle"))
+    return algorithm.startswith("MAPPO_aaai_") and algorithm.endswith((
+        "_cbf", "_speed", "_angle", "_speed_head", "_angle_head"))
+
+
+def is_angle_algorithm(algorithm):
+    return str(algorithm).endswith(("_angle", "_angle_head"))
 
 
 def rollout_worker(worker_id, args, conn):
@@ -368,11 +373,11 @@ def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint
         raise ValueError("Unsupported algorithm {} for this entrypoint. Allowed: {}".format(
             args.algorithm, ", ".join(allowed_algorithms)))
     argv = sys.argv[1:]
-    if str(args.algorithm).endswith("_angle"):
+    if is_angle_algorithm(args.algorithm):
         if "--angle_cover" not in argv:
             args.angle_cover = 100
         if "--r_cover" not in argv:
-            args.r_cover = 0.3
+            args.r_cover = 0.25
     if require_constraint_checkpoint and is_aaai_constraint_algorithm(args.algorithm):
         if not args.load_old_model or not args.load_path:
             raise ValueError("{} requires --load_old_model true and --load_path <MAPPO_aaai model dir>".format(

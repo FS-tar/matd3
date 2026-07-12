@@ -6,6 +6,14 @@ from envs.coverage.utils import angle_diff, Vector2D, arcsin_deg, normalize_angl
 from envs.coverage.core import World
 
 
+SPEED_CONSTRAINT_RATIO = 0.3
+
+
+def is_constraint_algorithm(algorithm, constraint):
+    algorithm = str(algorithm)
+    return algorithm.endswith("_{}".format(constraint)) or algorithm.endswith("_{}_head".format(constraint))
+
+
 class CoverageWorld(World):
     def __init__(self):
         super(CoverageWorld, self).__init__()
@@ -73,13 +81,13 @@ class CoverageWorld(World):
                     break
         
         # 检查线速度约束
-        if str(self.arglist.algorithm).endswith("_speed"):
+        if is_constraint_algorithm(self.arglist.algorithm, "speed"):
             for i, ag in enumerate(self.agents):
                 if self.collision or self.out_speed:
                     break
                 if not ag.alive:
                     continue
-                speed_limit = 0.4 * ag.max_speed
+                speed_limit = SPEED_CONSTRAINT_RATIO * ag.max_speed
                 if ag.state.p_vel[0] > speed_limit:
                     self.out_speed = True
 

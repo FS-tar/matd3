@@ -25,6 +25,14 @@ pos_obs = np.array([
 ])
 
 
+SPEED_CONSTRAINT_RATIO = 0.3
+
+
+def is_constraint_algorithm(algorithm, constraint):
+    algorithm = str(algorithm)
+    return algorithm.endswith("_{}".format(constraint)) or algorithm.endswith("_{}_head".format(constraint))
+
+
 class Scenario(BaseScenario):
     def __init__(self, arglist=None):
         self.arglist = arglist
@@ -176,9 +184,9 @@ class Scenario(BaseScenario):
                     rew += self.rew_collision
             
         # 超速惩罚
-        if str(self.algorithm).endswith('_speed'):
+        if is_constraint_algorithm(self.algorithm, "speed"):
             for ag in world.agents:
-                speed_limit = 0.4 * ag.max_speed
+                speed_limit = SPEED_CONSTRAINT_RATIO * ag.max_speed
                 linear_speed = ag.state.p_vel[0]
                 if linear_speed > speed_limit:
                     violation = (linear_speed - speed_limit) / max(ag.max_speed - speed_limit, 1e-6)
@@ -218,20 +226,20 @@ class Scenario(BaseScenario):
         
         # 障碍物的观测
         info_new = []
-        if str(self.algorithm).endswith("_cbf"):
+        if is_constraint_algorithm(self.algorithm, "cbf"):
             for obst in world.obstacles:
                 info_new.append(obst.state.p_pos - agent.state.p_pos)
                 info_new.append([obst.size])
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                                info_agents + info_pois), np.concatenate(info_new) if info_new else np.array(info_new)]
             
-        elif str(self.algorithm).endswith("_speed"):
-            speed_limit = 0.4 * agent.max_speed
+        elif is_constraint_algorithm(self.algorithm, "speed"):
+            speed_limit = SPEED_CONSTRAINT_RATIO * agent.max_speed
             linear_speed = agent.state.p_vel[0]
             info_new = [linear_speed / speed_limit, (speed_limit - linear_speed) / speed_limit]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
-        elif str(self.algorithm).endswith("_angle"):
+        elif is_constraint_algorithm(self.algorithm, "angle"):
             info_new = [agent.r_cover, agent.angle_cover]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
