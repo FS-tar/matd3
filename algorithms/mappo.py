@@ -21,6 +21,10 @@ def trains_constraint_head(algorithm):
     return str(algorithm).endswith(("_speed_head", "_angle_head"))
 
 
+def uses_residual_middle(algorithm):
+    return str(algorithm).endswith(("_speed", "_angle", "_speed_head", "_angle_head"))
+
+
 def is_aaai_algorithm(algorithm):
     algorithm = str(algorithm)
     return algorithm == "MAPPO_aaai" or algorithm.startswith("MAPPO_aaai_")
@@ -119,6 +123,7 @@ class MAPPOActor(nn.Module):
         self.actor_output_gain = getattr(args, "actor_output_gain", 0.1)
         self.use_split = is_aaai_algorithm(args.algorithm)
         self.use_middle = self.use_split and has_constraint_layer(args.algorithm)
+        self.use_residual_middle = self.use_middle and uses_residual_middle(args.algorithm)
         self.use_constraint_obs = has_constraint_layer(args.algorithm)
 
         if self.use_split:
@@ -129,12 +134,14 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
-                self.middle = nn.Sequential(
+                middle_layers = [
                     nn.Linear(self.hidden_dim + self.obs_new_dim, self.hidden_dim),
                     nn.ReLU(),
                     nn.Linear(self.hidden_dim, self.hidden_dim),
-                    nn.ReLU(),
-                )
+                ]
+                if not self.use_residual_middle:
+                    middle_layers.append(nn.ReLU())
+                self.middle = nn.Sequential(*middle_layers)
             self.head = nn.Linear(self.hidden_dim, self.action_dim)
         else:
             input_dim = self.obs_dim + self.N
@@ -146,11 +153,18 @@ class MAPPOActor(nn.Module):
         self.apply(orthogonal_init)
         if self.use_split:
             orthogonal_init(self.head, gain=self.actor_output_gain)
+            if self.use_residual_middle:
+                self.init_residual_middle()
         else:
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
             orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
         if self.use_middle:
             self.freeze_constraint_backbone()
+
+    def init_residual_middle(self):
+        output_layer = self.middle[-1]
+        nn.init.constant_(output_layer.weight, 0.0)
+        nn.init.constant_(output_layer.bias, 0.0)
 
     def freeze_constraint_backbone(self):
         for param in self.base.parameters():
@@ -166,7 +180,11 @@ class MAPPOActor(nn.Module):
         if self.use_split:
             features = self.base(x)
             if self.use_middle:
-                features = self.middle(torch.cat([features, obs_new], dim=-1))
+                middle_input = torch.cat([features, obs_new], dim=-1)
+                if self.use_residual_middle:
+                    features = features + self.middle(middle_input)
+                else:
+                    features = self.middle(middle_input)
             mean = self.max_action * torch.tanh(self.head(features))
         else:
             if self.use_constraint_obs:
