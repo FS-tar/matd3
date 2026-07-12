@@ -178,7 +178,7 @@ class Scenario(BaseScenario):
         # 超速惩罚
         if str(self.algorithm).endswith('_speed'):
             for ag in world.agents:
-                speed_limit = 0.6 * ag.max_speed
+                speed_limit = 0.4 * ag.max_speed
                 linear_speed = ag.state.p_vel[0]
                 if linear_speed > speed_limit:
                     violation = (linear_speed - speed_limit) / max(ag.max_speed - speed_limit, 1e-6)
@@ -226,7 +226,7 @@ class Scenario(BaseScenario):
                                info_agents + info_pois), np.concatenate(info_new) if info_new else np.array(info_new)]
             
         elif str(self.algorithm).endswith("_speed"):
-            speed_limit = 0.6 * agent.max_speed
+            speed_limit = 0.4 * agent.max_speed
             linear_speed = agent.state.p_vel[0]
             info_new = [linear_speed / speed_limit, (speed_limit - linear_speed) / speed_limit]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +

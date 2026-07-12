@@ -79,7 +79,7 @@ class CoverageWorld(World):
                     break
                 if not ag.alive:
                     continue
-                speed_limit = 0.6 * ag.max_speed
+                speed_limit = 0.4 * ag.max_speed
                 if ag.state.p_vel[0] > speed_limit:
                     self.out_speed = True
 
