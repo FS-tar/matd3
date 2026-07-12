@@ -1,6 +1,7 @@
 import copy
 import multiprocessing as mp
 import os
+import sys
 import time
 import traceback
 
@@ -366,6 +367,12 @@ def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint
     if args.algorithm not in allowed_algorithms:
         raise ValueError("Unsupported algorithm {} for this entrypoint. Allowed: {}".format(
             args.algorithm, ", ".join(allowed_algorithms)))
+    argv = sys.argv[1:]
+    if str(args.algorithm).endswith("_angle"):
+        if "--angle_cover" not in argv:
+            args.angle_cover = 100
+        if "--r_cover" not in argv:
+            args.r_cover = 0.3
     if require_constraint_checkpoint and is_aaai_constraint_algorithm(args.algorithm):
         if not args.load_old_model or not args.load_path:
             raise ValueError("{} requires --load_old_model true and --load_path <MAPPO_aaai model dir>".format(

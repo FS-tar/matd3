@@ -72,16 +72,16 @@ class CoverageWorld(World):
                     # print("agent col")
                     break
         
-        # 检查最大角速速度
+        # 检查线速度约束
         if str(self.arglist.algorithm).endswith("_speed"):
             for i, ag in enumerate(self.agents):
                 if self.collision or self.out_speed:
                     break
                 if not ag.alive:
                     continue
-                if ag.state.p_vel[1] > ag.max_angle_speed:  # 超过了最大角速度
+                speed_limit = 0.6 * ag.max_speed
+                if ag.state.p_vel[0] > speed_limit:
                     self.out_speed = True
-                    ag.alive = False
 
     def apply_action_force(self, p_force):
         for i, agent in enumerate(self.agents):
