@@ -232,12 +232,26 @@ class Scenario(BaseScenario):
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
         elif str(self.algorithm).endswith("_angle"):
-            info_new = [agent.r_cover, agent.angle_cover]
+            info_new = self.angle_constraint_info(agent, world)
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
         else:
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
+
+    @staticmethod
+    def angle_constraint_info(agent, world):
+        active_pois = [poi for poi in world.landmarks if not poi.done]
+        if not active_pois:
+            return np.zeros(2, dtype=np.float32)
+
+        target = min(active_pois, key=lambda poi: np.linalg.norm(poi.state.p_pos - agent.state.p_pos))
+        rel_pos = target.state.p_pos - agent.state.p_pos
+        target_angle = normalize_angle(np.degrees(np.arctan2(rel_pos[1], rel_pos[0])))
+        signed_delta = normalize_angle(target_angle - agent.state.p_angle)
+        half_cover = max(agent.angle_cover / 2.0, 1e-6)
+        margin = (half_cover - abs(signed_delta)) / half_cover
+        return np.array([signed_delta / 180.0, margin], dtype=np.float32)
 
     def done(self, agent, world):
         for ag in world.agents:
