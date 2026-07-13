@@ -11,6 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
+CONSTRAINT_ADAPTER_VERSION = 1
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
 
@@ -20,10 +21,6 @@ def has_constraint_layer(algorithm):
 
 def trains_constraint_head(algorithm):
     return str(algorithm).endswith(("_speed_head", "_angle_head"))
-
-
-def uses_residual_middle(algorithm):
-    return str(algorithm).endswith(("_cbf", "_speed", "_angle", "_speed_head", "_angle_head"))
 
 
 def is_aaai_algorithm(algorithm):
@@ -101,13 +98,13 @@ class ValueNorm(RunningMeanStd):
         super().__init__(())
 
     def normalize_tensor(self, x):
-        mean = torch.tensor(self.mean, dtype=torch.float, device=x.device)
-        std = torch.tensor(np.sqrt(self.var + 1e-8), dtype=torch.float, device=x.device)
+        mean = torch.tensor(float(np.asarray(self.mean)), dtype=torch.float, device=x.device)
+        std = torch.tensor(float(np.sqrt(np.asarray(self.var) + 1e-8)), dtype=torch.float, device=x.device)
         return torch.clamp((x - mean) / std, -10.0, 10.0)
 
     def denormalize_tensor(self, x):
-        mean = torch.tensor(self.mean, dtype=torch.float, device=x.device)
-        std = torch.tensor(np.sqrt(self.var + 1e-8), dtype=torch.float, device=x.device)
+        mean = torch.tensor(float(np.asarray(self.mean)), dtype=torch.float, device=x.device)
+        std = torch.tensor(float(np.sqrt(np.asarray(self.var) + 1e-8)), dtype=torch.float, device=x.device)
         return x * std + mean
 
 
@@ -124,7 +121,6 @@ class MAPPOActor(nn.Module):
         self.actor_output_gain = getattr(args, "actor_output_gain", 0.1)
         self.use_split = is_aaai_algorithm(args.algorithm)
         self.use_middle = self.use_split and has_constraint_layer(args.algorithm)
-        self.use_residual_middle = self.use_middle and uses_residual_middle(args.algorithm)
         self.use_constraint_obs = has_constraint_layer(args.algorithm)
 
         if self.use_split:
@@ -135,14 +131,17 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
-                middle_layers = [
+                # Match the original MATD3 transfer design: the new observation and
+                # pretrained base features must pass through a randomly initialized
+                # adapter before reaching the frozen head.  There is deliberately no
+                # residual bypass, otherwise a zero middle would reproduce the old
+                # policy without learning the constraint task.
+                self.middle = nn.Sequential(
                     nn.Linear(self.hidden_dim + self.obs_new_dim, self.hidden_dim),
                     nn.ReLU(),
                     nn.Linear(self.hidden_dim, self.hidden_dim),
-                ]
-                if not self.use_residual_middle:
-                    middle_layers.append(nn.ReLU())
-                self.middle = nn.Sequential(*middle_layers)
+                    nn.ReLU(),
+                )
             self.head = nn.Linear(self.hidden_dim, self.action_dim)
         else:
             input_dim = self.obs_dim + self.N
@@ -154,18 +153,11 @@ class MAPPOActor(nn.Module):
         self.apply(orthogonal_init)
         if self.use_split:
             orthogonal_init(self.head, gain=self.actor_output_gain)
-            if self.use_residual_middle:
-                self.init_residual_middle()
         else:
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
             orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
         if self.use_middle:
             self.freeze_constraint_backbone()
-
-    def init_residual_middle(self):
-        output_layer = self.middle[-1]
-        nn.init.constant_(output_layer.weight, 0.0)
-        nn.init.constant_(output_layer.bias, 0.0)
 
     def freeze_constraint_backbone(self):
         for param in self.base.parameters():
@@ -182,10 +174,7 @@ class MAPPOActor(nn.Module):
             features = self.base(x)
             if self.use_middle:
                 middle_input = torch.cat([features, obs_new], dim=-1)
-                if self.use_residual_middle:
-                    features = features + self.middle(middle_input)
-                else:
-                    features = self.middle(middle_input)
+                features = self.middle(middle_input)
             mean = self.head(features)
         else:
             if self.use_constraint_obs:
@@ -244,6 +233,8 @@ class MAPPO:
     def state_dict(self):
         state = {
             "policy_version": POLICY_VERSION,
+            "constraint_adapter_version": (
+                CONSTRAINT_ADAPTER_VERSION if self.actor.use_middle else None),
             "actor": copy.deepcopy(self.actor.state_dict()),
             "critic": copy.deepcopy(self.critic.state_dict()),
             "obs_rms": self.obs_rms.state_dict(),
@@ -260,6 +251,14 @@ class MAPPO:
                 "Checkpoints created before the single-tanh MAPPO fix must be retrained."
                 .format(version, POLICY_VERSION)
             )
+        if self.actor.use_middle:
+            adapter_version = state.get("constraint_adapter_version")
+            if adapter_version != CONSTRAINT_ADAPTER_VERSION:
+                raise ValueError(
+                    "Unsupported MAPPO constraint adapter version {}. Expected {}. "
+                    "Residual-middle checkpoints cannot be resumed as direct-middle policies."
+                    .format(adapter_version, CONSTRAINT_ADAPTER_VERSION)
+                )
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
         self.obs_rms.load_state_dict(state["obs_rms"])
@@ -284,6 +283,11 @@ class MAPPO:
                 .format(version, POLICY_VERSION)
             )
         actor_state = state["actor"]
+        if any(key.startswith("middle.") for key in actor_state):
+            raise ValueError(
+                "Constraint training requires a base MAPPO_aaai checkpoint without a middle network; "
+                "a constraint-stage checkpoint was provided instead."
+            )
         own_state = self.actor.state_dict()
         loadable_actor_state = {
             key: value for key, value in actor_state.items()
@@ -291,6 +295,30 @@ class MAPPO:
         }
         self.actor.load_state_dict(loadable_actor_state, strict=False)
         self.obs_rms.load_state_dict(state["obs_rms"])
+        self._warm_start_constraint_critic(state)
+
+    def _warm_start_constraint_critic(self, state):
+        """Load a base critic while initially ignoring the appended constraint obs."""
+        source_state = state.get("critic")
+        if source_state is None:
+            return
+        target_state = self.critic.state_dict()
+        first_weight_key = "net.0.weight"
+        for key, source in source_state.items():
+            target = target_state.get(key)
+            if target is None:
+                continue
+            if target.shape == source.shape:
+                target.copy_(source)
+                continue
+            if (key == first_weight_key and target.ndim == 2 and source.ndim == 2
+                    and target.shape[0] == source.shape[0]
+                    and target.shape[1] >= source.shape[1]):
+                target.zero_()
+                target[:, :source.shape[1]].copy_(source)
+        self.critic.load_state_dict(target_state)
+        if state.get("value_rms") is not None:
+            self.value_rms.load_state_dict(state["value_rms"])
 
     def update_obs_rms(self, obs, obs_new):
         self.obs_rms.update(obs.reshape(-1, self.obs_dim))
@@ -333,10 +361,11 @@ class MAPPO:
             logprob = self._squashed_logprob(dist, raw_action, action).sum()
             value = self.critic(obs_t.unsqueeze(0), obs_new_t.unsqueeze(0)).squeeze(0)
             value = self.value_rms.denormalize_tensor(value)
-        action_np = action.cpu().numpy()
+        action_np = np.asarray(action.cpu().tolist(), dtype=np.float32)
         result = (action_np, float(logprob.cpu().item()), float(value.cpu().item()))
         if return_raw_action:
-            return action_np, raw_action.cpu().numpy(), result[1], result[2]
+            raw_action_np = np.asarray(raw_action.cpu().tolist(), dtype=np.float32)
+            return action_np, raw_action_np, result[1], result[2]
         return result
 
     def evaluate_actions(self, obs, obs_new, actions, raw_actions=None):
@@ -483,7 +512,10 @@ class MAPPO:
                 metrics[key] /= update_count
         with torch.no_grad():
             value_pred = self.evaluate_values(obs_t, obs_new_t)
-            value_pred = self.value_rms.denormalize_tensor(value_pred).detach().cpu().numpy()
+            value_pred = np.asarray(
+                self.value_rms.denormalize_tensor(value_pred).detach().cpu().tolist(),
+                dtype=np.float32,
+            )
         metrics["explained_variance"] = explained_variance(value_pred, returns)
         self.update_obs_rms(raw_obs, raw_obs_new)
         return metrics

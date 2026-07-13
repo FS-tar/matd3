@@ -161,7 +161,7 @@ class MAPPOTrainer:
         self.policy = MAPPO(self.args)
         if is_aaai_constraint_algorithm(self.args.algorithm):
             self.policy.load_aaai_backbone(self.args.load_path)
-            print("load MAPPO_aaai base/head success")
+            print("load MAPPO_aaai base/head and warm-start critic success")
         elif self.args.load_old_model:
             self.policy.load_model(self.args.load_path)
             print("load trained MAPPO model success")
