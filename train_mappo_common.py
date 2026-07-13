@@ -172,6 +172,7 @@ class MAPPOTrainer:
         self.evaluation_records = []
         self.save_root, self.model_path, self.data_path, self.run_path = None, None, None, None
         self.last_model_path = None
+        self.step_offset = int(getattr(args, "curriculum_step_offset", 0))
         self.writer = None
         self.workers = []
         self.conns = []
@@ -212,19 +213,20 @@ class MAPPOTrainer:
                         next_save_step += self.args.save_model_freq_steps
 
                 if self.writer is not None:
-                    self.writer.add_scalar("MAPPO/policy_loss", metrics["policy_loss"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/value_loss", metrics["value_loss"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/entropy", metrics["entropy"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/approx_kl", metrics["approx_kl"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/clip_fraction", metrics["clip_fraction"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/explained_variance", metrics["explained_variance"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/initial_ratio_error", metrics["initial_ratio_error"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/raw_mean_abs", metrics["raw_mean_abs"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/raw_mean_max_abs", metrics["raw_mean_max_abs"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/action_abs", metrics["action_abs"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/log_std", metrics["log_std"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/actor_grad_norm", metrics["actor_grad_norm"], self.total_steps)
-                    self.writer.add_scalar("MAPPO/critic_grad_norm", metrics["critic_grad_norm"], self.total_steps)
+                    log_step = self.global_step
+                    self.writer.add_scalar("MAPPO/policy_loss", metrics["policy_loss"], log_step)
+                    self.writer.add_scalar("MAPPO/value_loss", metrics["value_loss"], log_step)
+                    self.writer.add_scalar("MAPPO/entropy", metrics["entropy"], log_step)
+                    self.writer.add_scalar("MAPPO/approx_kl", metrics["approx_kl"], log_step)
+                    self.writer.add_scalar("MAPPO/clip_fraction", metrics["clip_fraction"], log_step)
+                    self.writer.add_scalar("MAPPO/explained_variance", metrics["explained_variance"], log_step)
+                    self.writer.add_scalar("MAPPO/initial_ratio_error", metrics["initial_ratio_error"], log_step)
+                    self.writer.add_scalar("MAPPO/raw_mean_abs", metrics["raw_mean_abs"], log_step)
+                    self.writer.add_scalar("MAPPO/raw_mean_max_abs", metrics["raw_mean_max_abs"], log_step)
+                    self.writer.add_scalar("MAPPO/action_abs", metrics["action_abs"], log_step)
+                    self.writer.add_scalar("MAPPO/log_std", metrics["log_std"], log_step)
+                    self.writer.add_scalar("MAPPO/actor_grad_norm", metrics["actor_grad_norm"], log_step)
+                    self.writer.add_scalar("MAPPO/critic_grad_norm", metrics["critic_grad_norm"], log_step)
             save_final_checkpoint = True
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
@@ -360,23 +362,40 @@ class MAPPOTrainer:
         if self.writer is None:
             self.writer = SummaryWriter(log_dir=self.run_path)
         tags = ["Mean Reward", "Mean Coverage Rate", "Mean Collision Rate", "Mean Out Range Rate", "Mean done steps"]
-        self.writer.add_scalar(tags[0], summary["reward"], self.total_steps)
-        self.writer.add_scalar(tags[1], summary["coverage"], self.total_steps)
-        self.writer.add_scalar(tags[2], summary["collision"], self.total_steps)
-        self.writer.add_scalar(tags[3], summary["out_range"], self.total_steps)
-        self.writer.add_scalar(tags[4], summary["done_steps"], self.total_steps)
+        log_step = self.global_step
+        self.writer.add_scalar(tags[0], summary["reward"], log_step)
+        self.writer.add_scalar(tags[1], summary["coverage"], log_step)
+        self.writer.add_scalar(tags[2], summary["collision"], log_step)
+        self.writer.add_scalar(tags[3], summary["out_range"], log_step)
+        self.writer.add_scalar(tags[4], summary["done_steps"], log_step)
 
     def create_dir(self):
-        time_now = time.strftime('%m%d_%H%M%S')
-        save_root = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
+        curriculum_root = getattr(self.args, "curriculum_output_root", None)
+        if curriculum_root:
+            stage_index = int(getattr(self.args, "curriculum_stage_index"))
+            phase = str(getattr(self.args, "curriculum_phase"))
+            save_root = os.path.join(
+                curriculum_root,
+                "stages",
+                "{:02d}_{}_{}".format(stage_index, phase, self.args.algorithm),
+            )
+            self.run_path = os.path.join(
+                curriculum_root, "runs", str(getattr(self.args, "curriculum_method")))
+        else:
+            time_now = time.strftime('%m%d_%H%M%S')
+            save_root = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
+            self.run_path = save_root + "/runs"
         os.makedirs(save_root, exist_ok=True)
         self.save_root = save_root
         self.model_path = save_root + "/model"
         self.data_path = save_root + "/data_train"
-        self.run_path = save_root + "/runs"
         os.makedirs(self.model_path, exist_ok=True)
         os.makedirs(self.data_path, exist_ok=True)
         os.makedirs(self.run_path, exist_ok=True)
+
+    @property
+    def global_step(self):
+        return self.step_offset + self.total_steps
 
     def save_model(self):
         time_now = time.strftime('%m%d_%H%M%S')
@@ -514,13 +533,7 @@ def collect_stage_points(method, phase, result, stage_offset):
     return points
 
 
-def write_curriculum_curve(method, env_name, stage_results, points):
-    time_now = time.strftime('%m%d_%H%M%S')
-    output_root = "./results/{}/two_curve_{}_{}".format(env_name, method, time_now)
-    os.makedirs(output_root, exist_ok=True)
-    runs_root = os.path.join(output_root, "runs", method)
-    os.makedirs(runs_root, exist_ok=True)
-
+def write_curriculum_curve(method, output_root, stage_results, points):
     fields = [
         "method", "phase", "algorithm", "global_step", "local_step", "reward", "coverage",
         "collision", "out_range", "done_steps", "run_dir",
@@ -552,15 +565,6 @@ def write_curriculum_curve(method, env_name, stage_results, points):
                 "total_episodes": result["total_episodes"],
             })
 
-    writer = SummaryWriter(log_dir=runs_root)
-    for point in points:
-        writer.add_scalar("Mean Coverage Rate", point["coverage"], point["global_step"])
-        writer.add_scalar("Mean Reward", point["reward"], point["global_step"])
-        writer.add_scalar("Mean Collision Rate", point["collision"], point["global_step"])
-        writer.add_scalar("Mean Out Range Rate", point["out_range"], point["global_step"])
-        writer.add_scalar("Mean done steps", point["done_steps"], point["global_step"])
-    writer.flush()
-    writer.close()
     print("{} curriculum curve saved to {}".format(method, output_root))
     return output_root
 
@@ -574,13 +578,23 @@ def run_mappo_curriculum(base_args, method, argv):
     stage_offset = 0
     aaai_base_path = None
     constraint_steps = int(base_args.constraint_train_steps)
+    time_now = time.strftime('%m%d_%H%M%S')
+    run_name = "MAPPO_curriculum" if method == "baseline" else "MAPPO_aaai_curriculum"
+    output_root = "./results/{}/{}_FS-tar_{}".format(base_args.env_name, run_name, time_now)
+    os.makedirs(os.path.join(output_root, "stages"), exist_ok=True)
+    os.makedirs(os.path.join(output_root, "runs", method), exist_ok=True)
 
-    for phase, algorithm, obstacle_num in stage_specs(method):
+    for stage_index, (phase, algorithm, obstacle_num) in enumerate(stage_specs(method), start=1):
         max_steps = int(base_args.max_train_steps if phase == "base" else constraint_steps)
         load_path = None
         if method == "ours" and phase != "base":
             load_path = aaai_base_path
         args = make_stage_args(base_args, algorithm, max_steps, obstacle_num, load_path=load_path)
+        args.curriculum_output_root = output_root
+        args.curriculum_method = method
+        args.curriculum_phase = phase
+        args.curriculum_stage_index = stage_index
+        args.curriculum_step_offset = stage_offset
 
         print("\n===== {} {} ({}) =====".format(method, phase, algorithm))
         result = run_mappo_training_from_args(
@@ -598,7 +612,7 @@ def run_mappo_curriculum(base_args, method, argv):
             method, phase, result, stage_offset))
         stage_offset += int(result["total_steps"])
 
-    return write_curriculum_curve(method, base_args.env_name, stage_results, all_points)
+    return write_curriculum_curve(method, output_root, stage_results, all_points)
 
 
 def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint_checkpoint=False,
