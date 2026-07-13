@@ -8,4 +8,5 @@ if __name__ == '__main__':
     run_mappo_training(
         default_algorithm="MAPPO",
         allowed_algorithms=("MAPPO", "MAPPO_cbf", "MAPPO_speed", "MAPPO_angle"),
+        curriculum_method="baseline",
     )

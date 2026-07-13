@@ -10,6 +10,7 @@ from torch.distributions import Normal
 LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
+POLICY_VERSION = 2
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
 
@@ -22,7 +23,7 @@ def trains_constraint_head(algorithm):
 
 
 def uses_residual_middle(algorithm):
-    return str(algorithm).endswith(("_speed", "_angle", "_speed_head", "_angle_head"))
+    return str(algorithm).endswith(("_cbf", "_speed", "_angle", "_speed_head", "_angle_head"))
 
 
 def is_aaai_algorithm(algorithm):
@@ -185,11 +186,11 @@ class MAPPOActor(nn.Module):
                     features = features + self.middle(middle_input)
                 else:
                     features = self.middle(middle_input)
-            mean = self.max_action * torch.tanh(self.head(features))
+            mean = self.head(features)
         else:
             if self.use_constraint_obs:
                 x = torch.cat([x, obs_new], dim=-1)
-            mean = self.max_action * torch.tanh(self.actor(x))
+            mean = self.actor(x)
         log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
         return mean, log_std
 
@@ -211,6 +212,17 @@ class MAPPOCritic(nn.Module):
             x = obs.reshape(batch_size, -1)
         return self.net(x).squeeze(-1)
 
+    @property
+    def output_layer(self):
+        return self.net[-1]
+
+    def update_popart(self, old_mean, old_std, new_mean, new_std):
+        scale = old_std / new_std
+        with torch.no_grad():
+            self.output_layer.weight.mul_(scale)
+            self.output_layer.bias.mul_(old_std).add_(old_mean).sub_(new_mean).div_(new_std)
+        return float(scale)
+
 
 class MAPPO:
     def __init__(self, args):
@@ -231,6 +243,7 @@ class MAPPO:
 
     def state_dict(self):
         state = {
+            "policy_version": POLICY_VERSION,
             "actor": copy.deepcopy(self.actor.state_dict()),
             "critic": copy.deepcopy(self.critic.state_dict()),
             "obs_rms": self.obs_rms.state_dict(),
@@ -240,6 +253,13 @@ class MAPPO:
         return state
 
     def load_state_dict(self, state):
+        version = state.get("policy_version")
+        if version != POLICY_VERSION:
+            raise ValueError(
+                "Unsupported MAPPO checkpoint policy version {}. Expected {}. "
+                "Checkpoints created before the single-tanh MAPPO fix must be retrained."
+                .format(version, POLICY_VERSION)
+            )
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
         self.obs_rms.load_state_dict(state["obs_rms"])
@@ -256,6 +276,13 @@ class MAPPO:
 
     def load_aaai_backbone(self, load_path):
         state = torch.load(load_path + "/mappo.pth", map_location=self.device, weights_only=False)
+        version = state.get("policy_version")
+        if version != POLICY_VERSION:
+            raise ValueError(
+                "Unsupported MAPPO_aaai checkpoint policy version {}. Expected {}. "
+                "Retrain MAPPO_aaai before training constraint stages."
+                .format(version, POLICY_VERSION)
+            )
         actor_state = state["actor"]
         own_state = self.actor.state_dict()
         loadable_actor_state = {
@@ -278,23 +305,18 @@ class MAPPO:
             obs_new_norm = obs_new
         return obs_norm.astype(np.float32), obs_new_norm.astype(np.float32)
 
-    def _normalize_obs_tensor(self, obs, obs_new):
-        obs_mean = torch.tensor(self.obs_rms.mean, dtype=torch.float, device=self.device)
-        obs_std = torch.tensor(np.sqrt(self.obs_rms.var + 1e-8), dtype=torch.float, device=self.device)
-        obs = torch.clamp((obs - obs_mean) / obs_std, -10.0, 10.0)
-        if self.obs_new_rms is not None:
-            obs_new_mean = torch.tensor(self.obs_new_rms.mean, dtype=torch.float, device=self.device)
-            obs_new_std = torch.tensor(np.sqrt(self.obs_new_rms.var + 1e-8), dtype=torch.float, device=self.device)
-            obs_new = torch.clamp((obs_new - obs_new_mean) / obs_new_std, -10.0, 10.0)
-        return obs, obs_new
-
-    def act(self, obs_n, obs_new_n, deterministic=False):
+    def normalize_obs(self, obs_n, obs_new_n):
         obs = np.asarray(obs_n, dtype=np.float32)
         obs_new = np.asarray(obs_new_n, dtype=np.float32)
         if obs_new.size == 0:
             obs_new = np.zeros((self.N, 0), dtype=np.float32)
-        obs, obs_new = self._normalize_obs_np(obs, obs_new)
+        return self._normalize_obs_np(obs, obs_new)
 
+    def act(self, obs_n, obs_new_n, deterministic=False):
+        obs, obs_new = self.normalize_obs(obs_n, obs_new_n)
+        return self.act_normalized(obs, obs_new, deterministic=deterministic)
+
+    def act_normalized(self, obs, obs_new, deterministic=False, return_raw_action=False):
         obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
         obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
         agent_id = torch.arange(self.N, dtype=torch.long, device=self.device)
@@ -303,19 +325,22 @@ class MAPPO:
             std = log_std.exp()
             dist = Normal(mean, std)
             if deterministic:
-                action = torch.clamp(mean, -self.args.max_action, self.args.max_action)
-                raw_action = self._atanh(action / self.args.max_action)
+                raw_action = mean
+                action = self.args.max_action * torch.tanh(raw_action)
             else:
                 raw_action = dist.rsample()
                 action = self.args.max_action * torch.tanh(raw_action)
             logprob = self._squashed_logprob(dist, raw_action, action).sum()
             value = self.critic(obs_t.unsqueeze(0), obs_new_t.unsqueeze(0)).squeeze(0)
             value = self.value_rms.denormalize_tensor(value)
-        return action.cpu().numpy(), float(logprob.cpu().item()), float(value.cpu().item())
+        action_np = action.cpu().numpy()
+        result = (action_np, float(logprob.cpu().item()), float(value.cpu().item()))
+        if return_raw_action:
+            return action_np, raw_action.cpu().numpy(), result[1], result[2]
+        return result
 
-    def evaluate_actions(self, obs, obs_new, actions):
+    def evaluate_actions(self, obs, obs_new, actions, raw_actions=None):
         batch_size = obs.shape[0]
-        obs, obs_new = self._normalize_obs_tensor(obs, obs_new)
         obs_flat = obs.reshape(batch_size * self.N, self.obs_dim)
         obs_new_flat = obs_new.reshape(batch_size * self.N, self.obs_new_dim)
         agent_id = torch.arange(self.N, dtype=torch.long, device=self.device).repeat(batch_size)
@@ -323,7 +348,10 @@ class MAPPO:
         std = log_std.exp()
         dist = Normal(mean, std)
         action_flat = actions.reshape(batch_size * self.N, self.action_dim)
-        raw_action = self._atanh(action_flat / self.args.max_action)
+        if raw_actions is None:
+            raw_action = self._atanh(action_flat / self.args.max_action)
+        else:
+            raw_action = raw_actions.reshape(batch_size * self.N, self.action_dim)
         logprob = self._squashed_logprob(dist, raw_action, action_flat)
         logprob = logprob.sum(dim=-1).reshape(batch_size, self.N).sum(dim=-1)
         entropy = dist.entropy().sum(dim=-1).reshape(batch_size, self.N).sum(dim=-1)
@@ -333,19 +361,22 @@ class MAPPO:
     def update(self, rollout):
         obs = rollout["obs"].astype(np.float32)
         obs_new = rollout["obs_new"].astype(np.float32)
+        raw_obs = rollout["raw_obs"].astype(np.float32)
+        raw_obs_new = rollout["raw_obs_new"].astype(np.float32)
         actions = rollout["actions"].astype(np.float32)
+        raw_actions = rollout["raw_actions"].astype(np.float32)
         old_logprobs = rollout["logprobs"].astype(np.float32)
         old_values = rollout["values"].astype(np.float32)
         returns = rollout["returns"].astype(np.float32)
         advantages = rollout["advantages"].astype(np.float32)
 
-        self.update_obs_rms(obs, obs_new)
-        self.value_rms.update(returns)
+        self.update_value_rms(returns)
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
         obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
         actions_t = torch.tensor(actions, dtype=torch.float, device=self.device)
+        raw_actions_t = torch.tensor(raw_actions, dtype=torch.float, device=self.device)
         old_logprobs_t = torch.tensor(old_logprobs, dtype=torch.float, device=self.device)
         old_values_t = torch.tensor(old_values, dtype=torch.float, device=self.device)
         returns_t = torch.tensor(returns, dtype=torch.float, device=self.device)
@@ -354,7 +385,6 @@ class MAPPO:
         advantages_t = torch.tensor(advantages, dtype=torch.float, device=self.device)
 
         batch_size = obs_t.shape[0]
-        indexes = np.arange(batch_size)
         metrics = {
             "policy_loss": 0.0,
             "value_loss": 0.0,
@@ -362,15 +392,36 @@ class MAPPO:
             "approx_kl": 0.0,
             "clip_fraction": 0.0,
             "explained_variance": 0.0,
+            "initial_ratio_error": 0.0,
+            "raw_mean_abs": 0.0,
+            "raw_mean_max_abs": 0.0,
+            "action_abs": float(np.mean(np.abs(actions))),
+            "log_std": 0.0,
+            "actor_grad_norm": 0.0,
+            "critic_grad_norm": 0.0,
         }
         update_count = 0
 
+        with torch.no_grad():
+            initial_logprob, _, _ = self.evaluate_actions(obs_t, obs_new_t, actions_t, raw_actions_t)
+            initial_ratio = torch.exp(initial_logprob - old_logprobs_t)
+            metrics["initial_ratio_error"] = float(torch.max(torch.abs(initial_ratio - 1.0)).cpu().item())
+            if metrics["initial_ratio_error"] > 1e-4:
+                raise RuntimeError(
+                    "MAPPO rollout/update probability mismatch: max initial ratio error={:.6g}"
+                    .format(metrics["initial_ratio_error"])
+                )
+            raw_mean, log_std = self.actor_distribution(obs_t, obs_new_t)
+            metrics["raw_mean_abs"] = float(raw_mean.abs().mean().cpu().item())
+            metrics["raw_mean_max_abs"] = float(raw_mean.abs().max().cpu().item())
+            metrics["log_std"] = float(log_std.mean().cpu().item())
+
         for _ in range(self.args.ppo_epochs):
-            np.random.shuffle(indexes)
+            indexes = torch.randperm(batch_size, device=self.device)
             for start in range(0, batch_size, self.args.mini_batch_size):
                 mb_idx = indexes[start:start + self.args.mini_batch_size]
                 new_logprob, entropy, value = self.evaluate_actions(
-                    obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx])
+                    obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx], raw_actions_t[mb_idx])
                 log_ratio = new_logprob - old_logprobs_t[mb_idx]
                 ratio = log_ratio.exp()
 
@@ -397,13 +448,17 @@ class MAPPO:
                 self.actor_optimizer.zero_grad()
                 actor_loss.backward()
                 if self.args.use_grad_clip:
-                    nn.utils.clip_grad_norm_(self.actor.parameters(), self.args.max_grad_norm)
+                    actor_grad_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.args.max_grad_norm)
+                else:
+                    actor_grad_norm = self.grad_norm(self.actor.parameters())
                 self.actor_optimizer.step()
 
                 self.critic_optimizer.zero_grad()
                 critic_loss.backward()
                 if self.args.use_grad_clip:
-                    nn.utils.clip_grad_norm_(self.critic.parameters(), self.args.max_grad_norm)
+                    critic_grad_norm = nn.utils.clip_grad_norm_(self.critic.parameters(), self.args.max_grad_norm)
+                else:
+                    critic_grad_norm = self.grad_norm(self.critic.parameters())
                 self.critic_optimizer.step()
 
                 with torch.no_grad():
@@ -415,20 +470,56 @@ class MAPPO:
                 metrics["entropy"] += float(entropy_loss.detach().cpu().item())
                 metrics["approx_kl"] += float(approx_kl.detach().cpu().item())
                 metrics["clip_fraction"] += float(clip_fraction.detach().cpu().item())
+                metrics["actor_grad_norm"] += float(actor_grad_norm.detach().cpu().item())
+                metrics["critic_grad_norm"] += float(critic_grad_norm.detach().cpu().item())
                 update_count += 1
 
         if update_count > 0:
-            for key in metrics:
+            averaged_keys = (
+                "policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction",
+                "actor_grad_norm", "critic_grad_norm",
+            )
+            for key in averaged_keys:
                 metrics[key] /= update_count
         with torch.no_grad():
             value_pred = self.evaluate_values(obs_t, obs_new_t)
             value_pred = self.value_rms.denormalize_tensor(value_pred).detach().cpu().numpy()
         metrics["explained_variance"] = explained_variance(value_pred, returns)
+        self.update_obs_rms(raw_obs, raw_obs_new)
         return metrics
 
     def evaluate_values(self, obs, obs_new):
-        obs, obs_new = self._normalize_obs_tensor(obs, obs_new)
         return self.critic(obs, obs_new)
+
+    def actor_distribution(self, obs, obs_new):
+        batch_size = obs.shape[0]
+        obs_flat = obs.reshape(batch_size * self.N, self.obs_dim)
+        obs_new_flat = obs_new.reshape(batch_size * self.N, self.obs_new_dim)
+        agent_id = torch.arange(self.N, dtype=torch.long, device=self.device).repeat(batch_size)
+        return self.actor(obs_flat, obs_new_flat, agent_id)
+
+    def update_value_rms(self, returns):
+        old_mean = float(np.asarray(self.value_rms.mean))
+        old_std = float(np.sqrt(np.asarray(self.value_rms.var) + 1e-8))
+        self.value_rms.update(returns)
+        new_mean = float(np.asarray(self.value_rms.mean))
+        new_std = float(np.sqrt(np.asarray(self.value_rms.var) + 1e-8))
+        scale = self.critic.update_popart(old_mean, old_std, new_mean, new_std)
+        for parameter in (self.critic.output_layer.weight, self.critic.output_layer.bias):
+            state = self.critic_optimizer.state.get(parameter)
+            if not state:
+                continue
+            if "exp_avg" in state:
+                state["exp_avg"].mul_(scale)
+            if "exp_avg_sq" in state:
+                state["exp_avg_sq"].mul_(scale * scale)
+
+    @staticmethod
+    def grad_norm(parameters):
+        norms = [param.grad.detach().norm(2) for param in parameters if param.grad is not None]
+        if not norms:
+            return torch.tensor(0.0)
+        return torch.stack(norms).norm(2)
 
     def _squashed_logprob(self, dist, raw_action, action):
         logprob = dist.log_prob(raw_action)

@@ -135,14 +135,24 @@ class Scenario(BaseScenario):
 
         # 随机生成点的位置和角度，避开障碍区域
         generated = 0
+        attempts = 0
+        max_attempts = max(10000, self.num_pois * 1000)
         while generated < self.num_pois:
+            attempts += 1
+            if attempts > max_attempts:
+                raise RuntimeError(
+                    "Unable to place {} POIs outside {} obstacles after {} attempts"
+                    .format(self.num_pois, len(world.obstacles), max_attempts)
+                )
             random_pos = np.random.uniform(-0.8 * self.env_range, 0.8 * self.env_range, (1, 2))
 
-            for i, obstacle in enumerate(world.obstacles):
-                dis = np.linalg.norm(obstacle.state.p_pos - random_pos[0])
-                # 位于障碍物区域内
-                if dis < obstacle.size + self.env_range * 0.01:
-                    continue
+            inside_obstacle = any(
+                np.linalg.norm(obstacle.state.p_pos - random_pos[0])
+                < obstacle.size + self.env_range * 0.01
+                for obstacle in world.obstacles
+            )
+            if inside_obstacle:
+                continue
 
             world.landmarks[generated].state.p_pos = random_pos[0]
             world.landmarks[generated].state.p_angle = np.random.uniform(-180, 180)

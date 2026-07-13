@@ -62,6 +62,8 @@ def _get_train_config(parser: argparse.ArgumentParser):
                        help="seconds to wait for an asynchronous sampler chunk")
     group.add_argument("--max_train_steps", type=int, default=int(1e7),
                        help="Maximum number of environment steps for step-based training")
+    group.add_argument("--constraint_train_steps", type=int, default=int(5e6),
+                       help="Maximum environment steps for each constraint stage in MAPPO curriculum runs")
     group.add_argument("--eval_freq_steps", type=int, default=200000,
                        help="Evaluate the policy every this many environment steps")
     group.add_argument("--save_model_freq_steps", type=int, default=1000000,

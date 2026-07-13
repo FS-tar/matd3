@@ -28,10 +28,10 @@ class CoverageWorld(World):
         self.dt = 0.1
 
     def step(self):
-        self.update_collision()  # 计算是否与出界，是否发生碰撞
         p_force = [None for _ in range(len(self.agents))]
         p_force = self.apply_action_force(p_force)  # 得到位置控制率
         self.integrate_state(p_force)
+        self.update_collision()  # evaluate the state produced by the current action
         self.update_energy()
 
     def update_collision(self):
@@ -65,10 +65,10 @@ class CoverageWorld(World):
         for i, ag in enumerate(self.agents):
             if self.collision:
                 break
-            if ag.alive:
+            if not ag.alive:
                 continue
-            for j, ag2 in enumerate(self.agents):
-                if ag is ag2:
+            for ag2 in self.agents[i + 1:]:
+                if not ag2.alive:
                     continue
                 dist = np.linalg.norm(ag.state.p_pos - ag2.state.p_pos)
                 if dist < 2 * ag.size:

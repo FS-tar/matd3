@@ -16,4 +16,5 @@ if __name__ == '__main__':
             "MAPPO_aaai_angle_head",
         ),
         require_constraint_checkpoint=True,
+        curriculum_method="ours",
     )

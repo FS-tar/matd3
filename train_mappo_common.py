@@ -1,4 +1,5 @@
 import copy
+import csv
 import multiprocessing as mp
 import os
 import sys
@@ -59,7 +60,10 @@ def rollout_worker(worker_id, args, conn):
             rollout = {
                 "obs": [],
                 "obs_new": [],
+                "raw_obs": [],
+                "raw_obs_new": [],
                 "actions": [],
+                "raw_actions": [],
                 "logprobs": [],
                 "rewards": [],
                 "dones": [],
@@ -71,16 +75,21 @@ def rollout_worker(worker_id, args, conn):
             last_done = False
 
             for _ in range(worker_args.rollout_length):
-                action_n, logprob, value = policy.act(obs_n, obs_new_n, deterministic=False)
+                normalized_obs, normalized_obs_new = policy.normalize_obs(obs_n, obs_new_n)
+                action_n, raw_action_n, logprob, value = policy.act_normalized(
+                    normalized_obs, normalized_obs_new, deterministic=False, return_raw_action=True)
                 _, obs_next_n, obs_next_new_n, r_n, done_n, _ = env.step([a.copy() for a in action_n])
 
                 episode_steps += 1
                 env_done = all(done_n)
                 timeout = (episode_steps >= worker_args.episode_limit) and not env_done
                 done = env_done or timeout
-                rollout["obs"].append(np.asarray(obs_n, dtype=np.float32))
-                rollout["obs_new"].append(np.asarray(obs_new_n, dtype=np.float32))
+                rollout["obs"].append(normalized_obs)
+                rollout["obs_new"].append(normalized_obs_new)
+                rollout["raw_obs"].append(np.asarray(obs_n, dtype=np.float32))
+                rollout["raw_obs_new"].append(np.asarray(obs_new_n, dtype=np.float32))
                 rollout["actions"].append(np.asarray(action_n, dtype=np.float32))
+                rollout["raw_actions"].append(np.asarray(raw_action_n, dtype=np.float32))
                 rollout["logprobs"].append(logprob)
                 rollout["rewards"].append(float(r_n[0]))
                 rollout["dones"].append(env_done)
@@ -160,7 +169,9 @@ class MAPPOTrainer:
         self.total_steps = 0
         self.total_episodes = 0
         self.rewards, self.coverage, self.collision, self.done_steps, self.outRange = [], [], [], [], []
-        self.model_path, self.data_path, self.run_path = None, None, None
+        self.evaluation_records = []
+        self.save_root, self.model_path, self.data_path, self.run_path = None, None, None, None
+        self.last_model_path = None
         self.writer = None
         self.workers = []
         self.conns = []
@@ -175,6 +186,7 @@ class MAPPOTrainer:
     def run(self):
         self.create_dir()
         set_torch_threads(self.args.torch_threads)
+        save_final_checkpoint = False
         try:
             self.start_workers()
             next_eval_step = self.args.eval_freq_steps
@@ -184,6 +196,8 @@ class MAPPOTrainer:
                 rollouts = self.collect_rollouts()
                 batch = self.prepare_batch(rollouts)
                 metrics = self.policy.update(batch)
+                if not all(np.isfinite(value) for value in metrics.values()):
+                    raise FloatingPointError("MAPPO update produced non-finite metrics: {}".format(metrics))
                 self.total_steps += int(sum(r["steps"] for r in rollouts))
                 self.total_episodes += int(sum(r["episodes"] for r in rollouts))
 
@@ -204,16 +218,32 @@ class MAPPOTrainer:
                     self.writer.add_scalar("MAPPO/approx_kl", metrics["approx_kl"], self.total_steps)
                     self.writer.add_scalar("MAPPO/clip_fraction", metrics["clip_fraction"], self.total_steps)
                     self.writer.add_scalar("MAPPO/explained_variance", metrics["explained_variance"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/initial_ratio_error", metrics["initial_ratio_error"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/raw_mean_abs", metrics["raw_mean_abs"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/raw_mean_max_abs", metrics["raw_mean_max_abs"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/action_abs", metrics["action_abs"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/log_std", metrics["log_std"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/actor_grad_norm", metrics["actor_grad_norm"], self.total_steps)
+                    self.writer.add_scalar("MAPPO/critic_grad_norm", metrics["critic_grad_norm"], self.total_steps)
+            save_final_checkpoint = True
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
+            save_final_checkpoint = True
+            raise
         except Exception as exc:
             print(f"An error occurred: {exc}")
             raise
         finally:
             self.close_workers()
+            if save_final_checkpoint and self.model_path is not None and self.total_steps > 0:
+                self.save_model()
             self.save_record_data()
+            if self.writer is not None:
+                self.writer.flush()
+                self.writer.close()
             self.env.close()
             self.env_evaluate.close()
+        return self.run_result()
 
     def start_workers(self):
         worker_count = max(1, int(self.args.num_env_workers or self.args.num_workers))
@@ -267,7 +297,10 @@ class MAPPOTrainer:
         batch = {
             "obs": np.concatenate([rollout["obs"] for rollout in rollouts], axis=0),
             "obs_new": np.concatenate([rollout["obs_new"] for rollout in rollouts], axis=0),
+            "raw_obs": np.concatenate([rollout["raw_obs"] for rollout in rollouts], axis=0),
+            "raw_obs_new": np.concatenate([rollout["raw_obs_new"] for rollout in rollouts], axis=0),
             "actions": np.concatenate([rollout["actions"] for rollout in rollouts], axis=0),
+            "raw_actions": np.concatenate([rollout["raw_actions"] for rollout in rollouts], axis=0),
             "logprobs": np.concatenate([rollout["logprobs"] for rollout in rollouts], axis=0),
             "values": values.reshape(-1),
             "advantages": advantages.reshape(-1),
@@ -276,6 +309,8 @@ class MAPPOTrainer:
         return batch
 
     def evaluate_policy(self):
+        eval_rewards, eval_coverage = [], []
+        eval_collision, eval_out_range, eval_done_steps = [], [], []
         for _ in range(self.args.evaluate_nums):
             obs_n, obs_new_n = self.env_evaluate.reset()
             rew, col, out = 0, 0, 0
@@ -290,22 +325,33 @@ class MAPPOTrainer:
                 if self.env_evaluate.world.outRange:
                     out += 1
                 if all(done_n) or (step == self.args.episode_limit - 1):
-                    self.rewards.append(rew / (step + 1))
-                    self.coverage.append(self.env_evaluate.world.coverage_rate)
-                    self.collision.append(col / (step + 1))
-                    self.outRange.append(out / (step + 1))
-                    self.done_steps.append((step + 1) if self.env_evaluate.world.coverage_rate == 1.0
+                    eval_rewards.append(rew / (step + 1))
+                    eval_coverage.append(self.env_evaluate.world.coverage_rate)
+                    eval_collision.append(col / (step + 1))
+                    eval_out_range.append(out / (step + 1))
+                    eval_done_steps.append((step + 1) if self.env_evaluate.world.coverage_rate == 1.0
                                            else self.args.episode_limit)
                     break
 
-        print_freq = self.args.evaluate_nums
+        self.rewards.extend(eval_rewards)
+        self.coverage.extend(eval_coverage)
+        self.collision.extend(eval_collision)
+        self.outRange.extend(eval_out_range)
+        self.done_steps.extend(eval_done_steps)
+        summary = {
+            "step": int(self.total_steps),
+            "reward": float(np.mean(eval_rewards)),
+            "coverage": float(np.mean(eval_coverage)),
+            "collision": float(np.mean(eval_collision)),
+            "out_range": float(np.mean(eval_out_range)),
+            "done_steps": float(np.mean(eval_done_steps)),
+            "episodes": len(eval_rewards),
+        }
+        self.evaluation_records.append(summary)
         output = format("Steps: %.2fM, Episodes: %d, Rew: %.2f, Cov:%.2f, Col:%.3f, Out: %.3f, States: %d"
                         % (self.total_steps / 1e6, self.total_episodes,
-                           float(np.mean(self.rewards[-print_freq:])),
-                           float(np.mean(self.coverage[-print_freq:])),
-                           float(np.mean(self.collision[-print_freq:])),
-                           float(np.mean(self.outRange[-print_freq:])),
-                           float(np.mean(self.done_steps[-print_freq:])),
+                           summary["reward"], summary["coverage"], summary["collision"],
+                           summary["out_range"], summary["done_steps"],
                            ))
         print(output)
         with open(self.data_path + '/log.txt', 'a') as f:
@@ -314,16 +360,17 @@ class MAPPOTrainer:
         if self.writer is None:
             self.writer = SummaryWriter(log_dir=self.run_path)
         tags = ["Mean Reward", "Mean Coverage Rate", "Mean Collision Rate", "Mean Out Range Rate", "Mean done steps"]
-        self.writer.add_scalar(tags[0], np.mean(self.rewards[-print_freq:]), self.total_steps)
-        self.writer.add_scalar(tags[1], np.mean(self.coverage[-print_freq:]), self.total_steps)
-        self.writer.add_scalar(tags[2], np.mean(self.collision[-print_freq:]), self.total_steps)
-        self.writer.add_scalar(tags[3], np.mean(self.outRange[-print_freq:]), self.total_steps)
-        self.writer.add_scalar(tags[4], np.mean(self.done_steps[-print_freq:]), self.total_steps)
+        self.writer.add_scalar(tags[0], summary["reward"], self.total_steps)
+        self.writer.add_scalar(tags[1], summary["coverage"], self.total_steps)
+        self.writer.add_scalar(tags[2], summary["collision"], self.total_steps)
+        self.writer.add_scalar(tags[3], summary["out_range"], self.total_steps)
+        self.writer.add_scalar(tags[4], summary["done_steps"], self.total_steps)
 
     def create_dir(self):
         time_now = time.strftime('%m%d_%H%M%S')
         save_root = "./results/{}/{}_FS-tar_{}".format(self.env_name, self.args.algorithm, time_now)
         os.makedirs(save_root, exist_ok=True)
+        self.save_root = save_root
         self.model_path = save_root + "/model"
         self.data_path = save_root + "/data_train"
         self.run_path = save_root + "/runs"
@@ -336,7 +383,9 @@ class MAPPOTrainer:
         save_path = os.path.join(self.model_path, "steps_{:07d}_{}".format(self.total_steps, time_now))
         os.makedirs(save_path, exist_ok=True)
         self.policy.save_model(save_path)
+        self.last_model_path = save_path
         print('=time:{} steps:{} episode:{} save'.format(time_now, self.total_steps, self.total_episodes))
+        return save_path
 
     def save_record_data(self):
         if self.data_path is None:
@@ -345,6 +394,12 @@ class MAPPOTrainer:
         datas = [self.rewards, self.coverage, self.collision, self.outRange, self.done_steps]
         for name, data in zip(names, datas):
             np.savetxt(self.data_path + "/" + name, data)
+        summary_path = os.path.join(self.data_path, "evaluation_summary.csv")
+        with open(summary_path, "w", newline="") as file_obj:
+            fields = ["step", "reward", "coverage", "collision", "out_range", "done_steps", "episodes"]
+            writer = csv.DictWriter(file_obj, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(self.evaluation_records)
         time_now = time.strftime('%m%d_%H%M%S')
         print('=time:{} steps:{} episode:{} save record data success'.
               format(time_now, self.total_steps, self.total_episodes))
@@ -363,21 +418,34 @@ class MAPPOTrainer:
         for conn in self.conns:
             conn.close()
 
+    def run_result(self):
+        return {
+            "algorithm": self.args.algorithm,
+            "save_root": self.save_root,
+            "model_path": self.model_path,
+            "data_path": self.data_path,
+            "run_path": self.run_path,
+            "last_model_path": self.last_model_path,
+            "total_steps": self.total_steps,
+            "total_episodes": self.total_episodes,
+        }
 
-def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint_checkpoint=False):
-    parser = get_config()
-    args = parser.parse_args()
-    if args.algorithm == "MATD3_aaai":
-        args.algorithm = default_algorithm
-    if args.algorithm not in allowed_algorithms:
-        raise ValueError("Unsupported algorithm {} for this entrypoint. Allowed: {}".format(
-            args.algorithm, ", ".join(allowed_algorithms)))
-    argv = sys.argv[1:]
+
+def has_cli_arg(argv, name):
+    return any(arg == name or arg.startswith(name + "=") for arg in argv)
+
+
+def apply_algorithm_defaults(args, argv):
     if is_angle_algorithm(args.algorithm):
-        if "--angle_cover" not in argv:
+        if not has_cli_arg(argv, "--angle_cover"):
             args.angle_cover = 100
-        if "--r_cover" not in argv:
+        if not has_cli_arg(argv, "--r_cover"):
             args.r_cover = 0.25
+
+
+def run_mappo_training_from_args(args, argv=None, require_constraint_checkpoint=False):
+    argv = [] if argv is None else argv
+    apply_algorithm_defaults(args, argv)
     if require_constraint_checkpoint and is_aaai_constraint_algorithm(args.algorithm):
         if not args.load_old_model or not args.load_path:
             raise ValueError("{} requires --load_old_model true and --load_path <MAPPO_aaai model dir>".format(
@@ -388,4 +456,164 @@ def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint
     if not isinstance(args.device, torch.device):
         args.device = torch.device(args.device)
     trainer = MAPPOTrainer(args)
-    trainer.run()
+    return trainer.run()
+
+
+def make_stage_args(base_args, algorithm, max_train_steps, obstacle_num, load_path=None):
+    args = copy.deepcopy(base_args)
+    args.algorithm = algorithm
+    args.max_train_steps = max_train_steps
+    args.obstacle_num = obstacle_num
+    args.load_old_model = load_path is not None
+    args.load_path = load_path if load_path is not None else getattr(args, "load_path", "")
+    if is_angle_algorithm(algorithm):
+        args.angle_cover = 100
+        args.r_cover = 0.25
+    return args
+
+
+def stage_specs(method):
+    if method == "baseline":
+        return (
+            ("base", "MAPPO", 0),
+            ("cbf", "MAPPO_cbf", 3),
+            ("angle", "MAPPO_angle", 0),
+            ("speed", "MAPPO_speed", 0),
+        )
+    if method == "ours":
+        return (
+            ("base", "MAPPO_aaai", 0),
+            ("cbf", "MAPPO_aaai_cbf", 3),
+            ("angle", "MAPPO_aaai_angle", 0),
+            ("speed", "MAPPO_aaai_speed", 0),
+        )
+    raise ValueError("Unknown curriculum method: {}".format(method))
+
+
+def collect_stage_points(method, phase, result, stage_offset):
+    summary_path = os.path.join(result["data_path"], "evaluation_summary.csv")
+    if not os.path.exists(summary_path):
+        raise FileNotFoundError("Missing MAPPO evaluation summary: {}".format(summary_path))
+    points = []
+    with open(summary_path, newline="") as file_obj:
+        for row in csv.DictReader(file_obj):
+            local_step = int(row["step"])
+            points.append({
+                "method": method,
+                "phase": phase,
+                "algorithm": result["algorithm"],
+                "global_step": stage_offset + local_step,
+                "local_step": local_step,
+                "reward": float(row["reward"]),
+                "coverage": float(row["coverage"]),
+                "collision": float(row["collision"]),
+                "out_range": float(row["out_range"]),
+                "done_steps": float(row["done_steps"]),
+                "run_dir": result["save_root"],
+            })
+    return points
+
+
+def write_curriculum_curve(method, env_name, stage_results, points):
+    time_now = time.strftime('%m%d_%H%M%S')
+    output_root = "./results/{}/two_curve_{}_{}".format(env_name, method, time_now)
+    os.makedirs(output_root, exist_ok=True)
+    runs_root = os.path.join(output_root, "runs", method)
+    os.makedirs(runs_root, exist_ok=True)
+
+    fields = [
+        "method", "phase", "algorithm", "global_step", "local_step", "reward", "coverage",
+        "collision", "out_range", "done_steps", "run_dir",
+    ]
+    curve_path = os.path.join(output_root, "{}_curve.csv".format(method))
+    with open(curve_path, "w", newline="") as file_obj:
+        writer = csv.DictWriter(file_obj, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(points)
+
+    manifest_path = os.path.join(output_root, "manifest.csv")
+    with open(manifest_path, "w", newline="") as file_obj:
+        writer = csv.DictWriter(file_obj, fieldnames=[
+            "method", "phase", "algorithm", "run_dir", "data_path", "model_path",
+            "last_model_path", "total_steps", "total_episodes",
+        ])
+        writer.writeheader()
+        for item in stage_results:
+            result = item["result"]
+            writer.writerow({
+                "method": method,
+                "phase": item["phase"],
+                "algorithm": result["algorithm"],
+                "run_dir": result["save_root"],
+                "data_path": result["data_path"],
+                "model_path": result["model_path"],
+                "last_model_path": result["last_model_path"],
+                "total_steps": result["total_steps"],
+                "total_episodes": result["total_episodes"],
+            })
+
+    writer = SummaryWriter(log_dir=runs_root)
+    for point in points:
+        writer.add_scalar("Mean Coverage Rate", point["coverage"], point["global_step"])
+        writer.add_scalar("Mean Reward", point["reward"], point["global_step"])
+        writer.add_scalar("Mean Collision Rate", point["collision"], point["global_step"])
+        writer.add_scalar("Mean Out Range Rate", point["out_range"], point["global_step"])
+        writer.add_scalar("Mean done steps", point["done_steps"], point["global_step"])
+    writer.flush()
+    writer.close()
+    print("{} curriculum curve saved to {}".format(method, output_root))
+    return output_root
+
+
+def run_mappo_curriculum(base_args, method, argv):
+    if not has_cli_arg(argv, "--actor_output_gain"):
+        base_args.actor_output_gain = 0.01
+
+    stage_results = []
+    all_points = []
+    stage_offset = 0
+    aaai_base_path = None
+    constraint_steps = int(base_args.constraint_train_steps)
+
+    for phase, algorithm, obstacle_num in stage_specs(method):
+        max_steps = int(base_args.max_train_steps if phase == "base" else constraint_steps)
+        load_path = None
+        if method == "ours" and phase != "base":
+            load_path = aaai_base_path
+        args = make_stage_args(base_args, algorithm, max_steps, obstacle_num, load_path=load_path)
+
+        print("\n===== {} {} ({}) =====".format(method, phase, algorithm))
+        result = run_mappo_training_from_args(
+            args,
+            argv=[],
+            require_constraint_checkpoint=(method == "ours" and phase != "base"),
+        )
+        if method == "ours" and phase == "base":
+            aaai_base_path = result["last_model_path"]
+            if not aaai_base_path or not os.path.exists(os.path.join(aaai_base_path, "mappo.pth")):
+                raise FileNotFoundError("Cannot find final MAPPO_aaai checkpoint for ours curriculum")
+
+        stage_results.append({"phase": phase, "result": result})
+        all_points.extend(collect_stage_points(
+            method, phase, result, stage_offset))
+        stage_offset += int(result["total_steps"])
+
+    return write_curriculum_curve(method, base_args.env_name, stage_results, all_points)
+
+
+def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint_checkpoint=False,
+                       curriculum_method=None):
+    parser = get_config()
+    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if curriculum_method is not None and not has_cli_arg(argv, "--algorithm"):
+        args.algorithm = default_algorithm
+        run_mappo_curriculum(args, curriculum_method, argv)
+        return
+
+    if args.algorithm == "MATD3_aaai":
+        args.algorithm = default_algorithm
+    if args.algorithm not in allowed_algorithms:
+        raise ValueError("Unsupported algorithm {} for this entrypoint. Allowed: {}".format(
+            args.algorithm, ", ".join(allowed_algorithms)))
+    run_mappo_training_from_args(args, argv=argv, require_constraint_checkpoint=require_constraint_checkpoint)
