@@ -9,10 +9,10 @@ from torch.distributions import Normal
 
 from algorithms.mappo import CONSTRAINT_ADAPTER_VERSION, MAPPO
 from configs import get_config
-from train_mappo_common import get_mappo_config
+from train_mappo_common import deterministic_worker_seed, get_mappo_config
 
 
-def make_args(algorithm, obs_new_dim):
+def make_args(algorithm, obs_new_dim, seed=None):
     return SimpleNamespace(
         algorithm=algorithm,
         N=2,
@@ -35,6 +35,7 @@ def make_args(algorithm, obs_new_dim):
         value_coef=0.5,
         use_grad_clip=True,
         max_grad_norm=0.5,
+        seed=seed,
     )
 
 
@@ -53,6 +54,83 @@ class MAPPOTransferTest(unittest.TestCase):
         base.value_rms.count = 100.0
         torch.save(base.state_dict(), os.path.join(directory, "mappo.pth"))
         return base
+
+    def _make_paired_main_policies(self, seed=12345):
+        torch.manual_seed(seed)
+        baseline = MAPPO(make_args("MAPPO", 0, seed=seed))
+        baseline_next_random = torch.rand(4)
+        torch.manual_seed(seed)
+        ours = MAPPO(make_args("MAPPO_aaai", 0, seed=seed))
+        ours_next_random = torch.rand(4)
+        self.assertTrue(torch.equal(baseline_next_random, ours_next_random))
+        return baseline, ours
+
+    def _assert_paired_main_parameters_equal(self, baseline, ours):
+        layer_pairs = (
+            (baseline.actor.actor[0], ours.actor.base[0]),
+            (baseline.actor.actor[2], ours.actor.base[2]),
+            (baseline.actor.actor[4], ours.actor.head),
+        )
+        for baseline_layer, ours_layer in layer_pairs:
+            self.assertTrue(torch.equal(baseline_layer.weight, ours_layer.weight))
+            self.assertTrue(torch.equal(baseline_layer.bias, ours_layer.bias))
+        self.assertTrue(torch.equal(baseline.actor.log_std, ours.actor.log_std))
+        for name, value in baseline.critic.state_dict().items():
+            self.assertTrue(torch.equal(value, ours.critic.state_dict()[name]))
+
+    def test_paired_main_initialization_and_outputs_are_identical(self):
+        baseline, ours = self._make_paired_main_policies()
+        self._assert_paired_main_parameters_equal(baseline, ours)
+
+        obs = torch.linspace(-1.0, 1.0, 24).reshape(4, 2, 3)
+        obs_new = torch.empty(4, 2, 0)
+        with torch.no_grad():
+            baseline_mean, baseline_log_std = baseline.actor_distribution(obs, obs_new)
+            ours_mean, ours_log_std = ours.actor_distribution(obs, obs_new)
+            baseline_actions = torch.tanh(baseline_mean).reshape(4, 2, 2)
+            ours_actions = torch.tanh(ours_mean).reshape(4, 2, 2)
+            baseline_logprob, _, baseline_value = baseline.evaluate_actions(
+                obs, obs_new, baseline_actions, baseline_mean.reshape(4, 2, 2))
+            ours_logprob, _, ours_value = ours.evaluate_actions(
+                obs, obs_new, ours_actions, ours_mean.reshape(4, 2, 2))
+
+        self.assertTrue(torch.equal(baseline_mean, ours_mean))
+        self.assertTrue(torch.equal(baseline_log_std, ours_log_std))
+        self.assertTrue(torch.equal(baseline_actions, ours_actions))
+        self.assertTrue(torch.equal(baseline_logprob, ours_logprob))
+        self.assertTrue(torch.equal(baseline_value, ours_value))
+
+    def test_paired_main_single_ppo_update_remains_identical(self):
+        baseline, ours = self._make_paired_main_policies(seed=24680)
+        batch_size = 8
+        obs = torch.linspace(-0.75, 0.75, batch_size * 2 * 3).reshape(batch_size, 2, 3)
+        obs_new = torch.empty(batch_size, 2, 0)
+        with torch.no_grad():
+            mean, log_std = baseline.actor_distribution(obs, obs_new)
+            raw_actions = mean + torch.linspace(-0.2, 0.2, mean.numel()).reshape_as(mean)
+            actions = torch.tanh(raw_actions)
+            dist = Normal(mean, log_std.exp())
+            logprobs = baseline._squashed_logprob(dist, raw_actions, actions)
+            logprobs = logprobs.sum(dim=-1).reshape(batch_size, baseline.N)
+            values = baseline.value_rms.denormalize_tensor(baseline.critic(obs, obs_new))
+
+        rollout = {
+            "obs": obs.numpy().astype(np.float32),
+            "obs_new": obs_new.numpy().astype(np.float32),
+            "raw_obs": obs.numpy().astype(np.float32),
+            "raw_obs_new": obs_new.numpy().astype(np.float32),
+            "actions": actions.reshape(batch_size, 2, 2).numpy().astype(np.float32),
+            "raw_actions": raw_actions.reshape(batch_size, 2, 2).numpy().astype(np.float32),
+            "logprobs": logprobs.numpy().astype(np.float32),
+            "values": values.numpy().astype(np.float32),
+            "returns": (values + torch.linspace(-0.5, 0.5, batch_size)).numpy().astype(np.float32),
+            "advantages": np.linspace(-1.0, 1.0, batch_size, dtype=np.float32),
+        }
+        baseline_metrics = baseline.update(rollout)
+        ours_metrics = ours.update(rollout)
+
+        self.assertEqual(baseline_metrics, ours_metrics)
+        self._assert_paired_main_parameters_equal(baseline, ours)
 
     def test_constraint_actor_uses_random_direct_middle_and_trainable_log_std(self):
         policy = MAPPO(make_args("MAPPO_aaai_cbf", 2))
@@ -157,9 +235,17 @@ class MAPPOTransferTest(unittest.TestCase):
                 self.assertEqual(sampled_logprobs.shape, (policy.N,))
 
     def test_mappo_gamma_default_does_not_change_shared_config_default(self):
-        self.assertAlmostEqual(get_mappo_config().parse_args([]).gamma, 0.99)
+        defaults = get_mappo_config().parse_args([])
+        self.assertAlmostEqual(defaults.gamma, 0.99)
+        self.assertIsNone(defaults.seed)
+        self.assertFalse(defaults.deterministic_torch)
         self.assertAlmostEqual(get_mappo_config().parse_args(["--gamma", "0.95"]).gamma, 0.95)
         self.assertAlmostEqual(get_config().parse_args([]).gamma, 0.95)
+
+    def test_explicit_worker_seeds_are_stable_and_distinct(self):
+        seeds = [deterministic_worker_seed(12345, worker_id) for worker_id in range(4)]
+        self.assertEqual(seeds, [deterministic_worker_seed(12345, worker_id) for worker_id in range(4)])
+        self.assertEqual(len(set(seeds)), 4)
 
     def test_per_agent_ratio_does_not_clip_small_individual_changes(self):
         agent_count = 4

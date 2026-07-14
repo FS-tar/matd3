@@ -2,6 +2,7 @@ import copy
 import csv
 import multiprocessing as mp
 import os
+import random
 import sys
 import time
 import traceback
@@ -11,7 +12,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from algorithms.mappo import MAPPO
-from configs import get_config
+from configs import get_config, str2bool
 from envs.make_env import make_env
 
 
@@ -22,6 +23,32 @@ def set_torch_threads(num_threads):
             torch.set_num_interop_threads(1)
         except RuntimeError:
             pass
+
+
+def configure_reproducibility(args):
+    seed = getattr(args, "seed", None)
+    deterministic = bool(getattr(args, "deterministic_torch", False))
+    if seed is None:
+        if deterministic:
+            raise ValueError("--deterministic_torch true requires an explicit --seed")
+        return
+
+    seed = int(seed)
+    random.seed(seed)
+    np.random.seed(seed % (2 ** 32 - 1))
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        torch.use_deterministic_algorithms(True)
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = True
+    print("Seed: {}, deterministic_torch: {}".format(seed, deterministic))
+
+
+def deterministic_worker_seed(base_seed, worker_id):
+    return (int(base_seed) + int(worker_id) * 104729) % (2 ** 31 - 1)
 
 
 def is_aaai_constraint_algorithm(algorithm):
@@ -40,11 +67,23 @@ def rollout_worker(worker_id, args, conn):
         set_torch_threads(args.worker_torch_threads)
         worker_args = copy.deepcopy(args)
         worker_args.device = torch.device("cpu")
-        np.random.seed((os.getpid() + worker_id * 104729) % (2 ** 32 - 1))
-        torch.manual_seed((os.getpid() + worker_id * 15485863) % (2 ** 31 - 1))
+        base_seed = getattr(worker_args, "seed", None)
+        if base_seed is None:
+            np.random.seed((os.getpid() + worker_id * 104729) % (2 ** 32 - 1))
+            torch.manual_seed((os.getpid() + worker_id * 15485863) % (2 ** 31 - 1))
+            action_seed = None
+        else:
+            worker_seed = deterministic_worker_seed(base_seed, worker_id)
+            np.random.seed(worker_seed)
+            torch.manual_seed(worker_seed)
+            action_seed = (worker_seed + 1000003) % (2 ** 31 - 1)
 
         env = make_env(worker_args)
         policy = MAPPO(worker_args)
+        if action_seed is not None:
+            # Decouple action sampling from any random numbers consumed while
+            # constructing the local policy replica.
+            torch.manual_seed(action_seed)
         obs_n, obs_new_n = env.reset()
         episode_steps = 0
 
@@ -476,6 +515,8 @@ def run_mappo_training_from_args(args, argv=None, require_constraint_checkpoint=
 
     if not isinstance(args.device, torch.device):
         args.device = torch.device(args.device)
+    set_torch_threads(args.torch_threads)
+    configure_reproducibility(args)
     trainer = MAPPOTrainer(args)
     return trainer.run()
 
@@ -620,6 +661,11 @@ def run_mappo_curriculum(base_args, method, argv):
 def get_mappo_config():
     parser = get_config()
     parser.set_defaults(gamma=0.99)
+    group = parser.add_argument_group("MAPPO reproducibility")
+    group.add_argument("--seed", type=int, default=None,
+                       help="Optional seed for paired deterministic MAPPO runs")
+    group.add_argument("--deterministic_torch", type=str2bool, default=False,
+                       help="Use deterministic torch operations; requires --seed")
     return parser
 
 

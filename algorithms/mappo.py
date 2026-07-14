@@ -143,6 +143,13 @@ class MAPPOActor(nn.Module):
                     nn.ReLU(),
                 )
             self.head = nn.Linear(self.hidden_dim, self.action_dim)
+            if not self.use_middle:
+                # Plain MAPPO builds its actor through mlp(), which performs one
+                # initialization pass before the common Actor-wide pass below.
+                # Mirror that pass for the split main so an identical torch seed
+                # produces exactly the same base/head weights and RNG state.
+                self.base.apply(orthogonal_init)
+                orthogonal_init(self.head, gain=self.actor_output_gain)
         else:
             input_dim = self.obs_dim + self.N
             if self.use_constraint_obs:
@@ -222,6 +229,12 @@ class MAPPO:
         self.device = args.device
         self.actor = MAPPOActor(args).to(self.device)
         self.critic = MAPPOCritic(args).to(self.device)
+        self.minibatch_generator = None
+        seed = getattr(args, "seed", None)
+        if seed is not None:
+            generator_device = self.device if self.device.type == "cuda" else torch.device("cpu")
+            self.minibatch_generator = torch.Generator(device=generator_device)
+            self.minibatch_generator.manual_seed(int(seed) + 2000003)
         if self.actor.use_middle:
             actor_network_params = [
                 param for name, param in self.actor.named_parameters()
@@ -487,7 +500,11 @@ class MAPPO:
             metrics["log_std"] = float(log_std.mean().cpu().item())
 
         for _ in range(self.args.ppo_epochs):
-            indexes = torch.randperm(batch_size, device=self.device)
+            indexes = torch.randperm(
+                batch_size,
+                device=self.device,
+                generator=self.minibatch_generator,
+            )
             for start in range(0, batch_size, self.args.mini_batch_size):
                 mb_idx = indexes[start:start + self.args.mini_batch_size]
                 new_logprob, entropy, value = self.evaluate_actions(
