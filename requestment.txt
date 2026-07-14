@@ -4,3 +4,4 @@ imageio
 tensorboard
 gym==0.10.5
 scipy
+matplotlib
