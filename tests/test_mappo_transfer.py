@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
@@ -9,6 +10,7 @@ from torch.distributions import Normal
 
 from algorithms.mappo import CONSTRAINT_ADAPTER_VERSION, MAPPO
 from configs import get_config
+import train_mappo_common as mappo_common
 from train_mappo_common import deterministic_worker_seed, get_mappo_config
 
 
@@ -246,6 +248,19 @@ class MAPPOTransferTest(unittest.TestCase):
         seeds = [deterministic_worker_seed(12345, worker_id) for worker_id in range(4)]
         self.assertEqual(seeds, [deterministic_worker_seed(12345, worker_id) for worker_id in range(4)])
         self.assertEqual(len(set(seeds)), 4)
+
+    def test_interop_thread_configuration_is_process_idempotent(self):
+        old_state = mappo_common._INTEROP_THREADS_CONFIGURED
+        try:
+            mappo_common._INTEROP_THREADS_CONFIGURED = False
+            with mock.patch.object(torch, "set_num_threads") as set_threads, \
+                    mock.patch.object(torch, "set_num_interop_threads") as set_interop_threads:
+                mappo_common.set_torch_threads(8)
+                mappo_common.set_torch_threads(8)
+            self.assertEqual(set_threads.call_count, 2)
+            set_interop_threads.assert_called_once_with(1)
+        finally:
+            mappo_common._INTEROP_THREADS_CONFIGURED = old_state
 
     def test_per_agent_ratio_does_not_clip_small_individual_changes(self):
         agent_count = 4

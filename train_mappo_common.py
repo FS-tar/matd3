@@ -16,13 +16,19 @@ from configs import get_config, str2bool
 from envs.make_env import make_env
 
 
+_INTEROP_THREADS_CONFIGURED = False
+
+
 def set_torch_threads(num_threads):
+    global _INTEROP_THREADS_CONFIGURED
     if num_threads and num_threads > 0:
         torch.set_num_threads(num_threads)
-        try:
-            torch.set_num_interop_threads(1)
-        except RuntimeError:
-            pass
+        if not _INTEROP_THREADS_CONFIGURED:
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+            _INTEROP_THREADS_CONFIGURED = True
 
 
 def configure_reproducibility(args):
