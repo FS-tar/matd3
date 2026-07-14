@@ -134,7 +134,7 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertEqual(baseline_metrics, ours_metrics)
         self._assert_paired_main_parameters_equal(baseline, ours)
 
-    def test_constraint_actor_uses_random_direct_middle_and_trainable_log_std(self):
+    def test_constraint_actor_uses_random_signed_residual_and_trainable_log_std(self):
         policy = MAPPO(make_args("MAPPO_aaai_cbf", 2))
         actor = policy.actor
         self.assertTrue(all(not p.requires_grad for p in actor.base.parameters()))
@@ -148,11 +148,19 @@ class MAPPOTransferTest(unittest.TestCase):
         agent_id = torch.tensor([0, 1, 0, 1])
         one_hot = torch.nn.functional.one_hot(agent_id, num_classes=2).float()
         base_features = actor.base(torch.cat([obs, one_hot], dim=-1))
-        middle_features = actor.middle(torch.cat([base_features, obs_new], dim=-1))
+        correction = actor.middle(torch.cat([base_features, obs_new], dim=-1))
         mean, _ = actor(obs, obs_new, agent_id)
 
-        self.assertTrue(torch.allclose(mean, actor.head(middle_features)))
-        self.assertFalse(torch.allclose(mean, actor.head(base_features + middle_features)))
+        expected_mean = actor.head(base_features + correction)
+        main_mean = actor.head(base_features)
+        projected_correction = torch.nn.functional.linear(
+            correction, actor.head.weight, bias=None)
+        self.assertIsInstance(actor.middle[-1], torch.nn.Linear)
+        self.assertTrue(torch.allclose(mean, expected_mean))
+        self.assertTrue(torch.allclose(mean, main_mean + projected_correction, atol=1e-7))
+        self.assertFalse(torch.allclose(mean, main_mean))
+        self.assertFalse(torch.allclose(mean, actor.head(correction)))
+        self.assertGreater(float(correction.norm().item()), 0.0)
         self.assertGreater(sum(p.detach().abs().sum().item() for p in actor.middle.parameters()), 0.0)
 
     def test_base_critic_is_preserved_when_constraint_input_is_appended(self):
@@ -172,20 +180,46 @@ class MAPPOTransferTest(unittest.TestCase):
             self.assertTrue(np.allclose(base.value_rms.mean, constraint.value_rms.mean))
             self.assertTrue(np.allclose(base.obs_rms.mean, constraint.obs_rms.mean))
 
-    def test_direct_middle_checkpoint_has_version_and_old_one_is_rejected(self):
+    def test_residual_middle_checkpoint_has_version_and_old_one_is_rejected(self):
         policy = MAPPO(make_args("MAPPO_aaai_angle", 2))
         state = policy.state_dict()
         self.assertEqual(state["constraint_adapter_version"], CONSTRAINT_ADAPTER_VERSION)
 
         old_state = dict(state)
         old_state.pop("constraint_adapter_version")
-        with self.assertRaisesRegex(ValueError, "Residual-middle checkpoints"):
+        with self.assertRaisesRegex(ValueError, "Direct-middle checkpoints"):
             policy.load_state_dict(old_state)
 
         with tempfile.TemporaryDirectory() as directory:
             torch.save(state, os.path.join(directory, "mappo.pth"))
             with self.assertRaisesRegex(ValueError, "requires a base MAPPO_aaai checkpoint"):
                 policy.load_aaai_backbone(directory)
+
+    def test_backbone_loader_rejects_baseline_missing_keys_and_missing_stats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = MAPPO(make_args("MAPPO", 0))
+            torch.save(baseline.state_dict(), os.path.join(directory, "mappo.pth"))
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 2))
+            with self.assertRaisesRegex(ValueError, "missing required actor keys"):
+                constraint.load_aaai_backbone(directory)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = MAPPO(make_args("MAPPO_aaai", 0))
+            state = base.state_dict()
+            state["actor"].pop("head.bias")
+            torch.save(state, os.path.join(directory, "mappo.pth"))
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 2))
+            with self.assertRaisesRegex(ValueError, "head.bias"):
+                constraint.load_aaai_backbone(directory)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = MAPPO(make_args("MAPPO_aaai", 0))
+            state = base.state_dict()
+            state["obs_rms"] = None
+            torch.save(state, os.path.join(directory, "mappo.pth"))
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 2))
+            with self.assertRaisesRegex(ValueError, "missing obs_rms"):
+                constraint.load_aaai_backbone(directory)
 
     def test_rollout_logprob_matches_first_ppo_evaluation(self):
         policy = MAPPO(make_args("MAPPO_aaai_speed", 2))
@@ -249,6 +283,42 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertEqual(seeds, [deterministic_worker_seed(12345, worker_id) for worker_id in range(4)])
         self.assertEqual(len(set(seeds)), 4)
 
+    def test_constraint_evaluation_metrics_are_separated(self):
+        first = SimpleNamespace(
+            alive=True,
+            size=0.10,
+            max_speed=1.0,
+            state=SimpleNamespace(
+                p_pos=np.array([0.0, 0.0]),
+                p_vel=np.array([0.31, 0.0]),
+            ),
+        )
+        second = SimpleNamespace(
+            alive=True,
+            size=0.05,
+            max_speed=1.0,
+            state=SimpleNamespace(
+                p_pos=np.array([0.14, 0.0]),
+                p_vel=np.array([0.0, 0.0]),
+            ),
+        )
+        obstacle = SimpleNamespace(
+            size=0.02,
+            state=SimpleNamespace(p_pos=np.array([0.10, 0.0])),
+        )
+        world = SimpleNamespace(agents=[first, second], obstacles=[obstacle])
+
+        self.assertTrue(mappo_common._speed_violation(world))
+        self.assertTrue(mappo_common._agent_collision(world))
+        self.assertTrue(mappo_common._obstacle_collision(world))
+
+        first.state.p_vel[0] = 0.30
+        second.state.p_pos[0] = 1.0
+        obstacle.state.p_pos[0] = 2.0
+        self.assertFalse(mappo_common._speed_violation(world))
+        self.assertFalse(mappo_common._agent_collision(world))
+        self.assertFalse(mappo_common._obstacle_collision(world))
+
     def test_interop_thread_configuration_is_process_idempotent(self):
         old_state = mappo_common._INTEROP_THREADS_CONFIGURED
         try:
@@ -298,6 +368,8 @@ class MAPPOTransferTest(unittest.TestCase):
         }
         log_std_before = policy.actor.log_std.detach().clone()
         critic_before = {name: value.detach().clone() for name, value in policy.critic.state_dict().items()}
+        obs_rms_before = policy.obs_rms.state_dict()
+        obs_new_rms_count_before = policy.obs_new_rms.count
 
         rollout = {
             "obs": np.asarray(obs.tolist(), dtype=np.float32),
@@ -320,8 +392,11 @@ class MAPPOTransferTest(unittest.TestCase):
             "policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction",
             "ratio_mean", "ratio_std", "explained_variance", "initial_ratio_error",
             "raw_mean_abs", "raw_mean_max_abs", "action_abs", "log_std",
-            "actor_grad_norm", "critic_grad_norm",
+            "actor_grad_norm", "critic_grad_norm", "correction_l2_mean",
+            "correction_l2_max",
         })
+        self.assertGreater(metrics["correction_l2_mean"], 0.0)
+        self.assertGreaterEqual(metrics["correction_l2_max"], metrics["correction_l2_mean"])
         for name, value in policy.actor.base.state_dict().items():
             self.assertTrue(torch.equal(value, base_before[name]))
         for name, value in policy.actor.head.state_dict().items():
@@ -335,6 +410,11 @@ class MAPPOTransferTest(unittest.TestCase):
             not torch.equal(value, critic_before[name])
             for name, value in policy.critic.state_dict().items()
         ))
+        obs_rms_after = policy.obs_rms.state_dict()
+        self.assertTrue(np.array_equal(obs_rms_before["mean"], obs_rms_after["mean"]))
+        self.assertTrue(np.array_equal(obs_rms_before["var"], obs_rms_after["var"]))
+        self.assertEqual(obs_rms_before["count"], obs_rms_after["count"])
+        self.assertGreater(policy.obs_new_rms.count, obs_new_rms_count_before)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
-CONSTRAINT_ADAPTER_VERSION = 1
+CONSTRAINT_ADAPTER_VERSION = 2
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
 
@@ -131,16 +131,13 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
-                # Match the original MATD3 transfer design: the new observation and
-                # pretrained base features must pass through a randomly initialized
-                # adapter before reaching the frozen head.  There is deliberately no
-                # residual bypass, otherwise a zero middle would reproduce the old
-                # policy without learning the constraint task.
+                # The randomly initialized adapter learns a signed correction to the
+                # frozen main-policy features.  Keeping the final layer linear is
+                # important: constraints must be able to correct in either direction.
                 self.middle = nn.Sequential(
                     nn.Linear(self.hidden_dim + self.obs_new_dim, self.hidden_dim),
                     nn.ReLU(),
                     nn.Linear(self.hidden_dim, self.hidden_dim),
-                    nn.ReLU(),
                 )
             self.head = nn.Linear(self.hidden_dim, self.action_dim)
             if not self.use_middle:
@@ -180,7 +177,7 @@ class MAPPOActor(nn.Module):
             features = self.base(x)
             if self.use_middle:
                 middle_input = torch.cat([features, obs_new], dim=-1)
-                features = self.middle(middle_input)
+                features = features + self.middle(middle_input)
             mean = self.head(features)
         else:
             if self.use_constraint_obs:
@@ -188,6 +185,14 @@ class MAPPOActor(nn.Module):
             mean = self.actor(x)
         log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
         return mean, log_std
+
+    def constraint_correction(self, obs, obs_new, agent_id):
+        """Return the feature-space residual produced by the constraint adapter."""
+        if not self.use_middle:
+            raise RuntimeError("constraint_correction is only available for constraint actors")
+        one_hot = F.one_hot(agent_id, num_classes=self.N).float()
+        features = self.base(torch.cat([obs, one_hot], dim=-1))
+        return self.middle(torch.cat([features, obs_new], dim=-1))
 
 
 class MAPPOCritic(nn.Module):
@@ -281,7 +286,7 @@ class MAPPO:
             if adapter_version != CONSTRAINT_ADAPTER_VERSION:
                 raise ValueError(
                     "Unsupported MAPPO constraint adapter version {}. Expected {}. "
-                    "Residual-middle checkpoints cannot be resumed as direct-middle policies."
+                    "Direct-middle checkpoints cannot be resumed as residual-middle policies."
                     .format(adapter_version, CONSTRAINT_ADAPTER_VERSION)
                 )
         self.actor.load_state_dict(state["actor"])
@@ -307,32 +312,86 @@ class MAPPO:
                 "Retrain MAPPO_aaai before training constraint stages."
                 .format(version, POLICY_VERSION)
             )
-        actor_state = state["actor"]
+        actor_state = state.get("actor")
+        if not isinstance(actor_state, dict):
+            raise ValueError("MAPPO_aaai base checkpoint is missing a valid actor state dictionary.")
         if any(key.startswith("middle.") for key in actor_state):
             raise ValueError(
                 "Constraint training requires a base MAPPO_aaai checkpoint without a middle network; "
                 "a constraint-stage checkpoint was provided instead."
             )
         own_state = self.actor.state_dict()
-        loadable_actor_state = {
-            key: value for key, value in actor_state.items()
-            if key in own_state and own_state[key].shape == value.shape
+        required_actor_keys = {
+            key for key in own_state
+            if key == "log_std" or key.startswith("base.") or key.startswith("head.")
         }
+        missing_actor_keys = sorted(required_actor_keys - set(actor_state))
+        if missing_actor_keys:
+            raise ValueError(
+                "MAPPO_aaai base checkpoint is missing required actor keys: {}"
+                .format(", ".join(missing_actor_keys))
+            )
+        mismatched_actor_keys = sorted(
+            key for key in required_actor_keys
+            if own_state[key].shape != actor_state[key].shape
+        )
+        if mismatched_actor_keys:
+            details = ", ".join(
+                "{} source={} target={}".format(
+                    key, tuple(actor_state[key].shape), tuple(own_state[key].shape))
+                for key in mismatched_actor_keys
+            )
+            raise ValueError("MAPPO_aaai base checkpoint actor shape mismatch: " + details)
+        loadable_actor_state = {key: actor_state[key] for key in required_actor_keys}
         self.actor.load_state_dict(loadable_actor_state, strict=False)
+        if state.get("obs_rms") is None:
+            raise ValueError("MAPPO_aaai base checkpoint is missing obs_rms.")
         self.obs_rms.load_state_dict(state["obs_rms"])
         self._warm_start_constraint_critic(state)
+        self.backbone_diagnostics = self._backbone_diagnostics()
+        print(
+            "Loaded MAPPO_aaai backbone: head_singular_values={}, "
+            "head_condition={:.6g}, log_std=[{:.6g}, {:.6g}] (mean={:.6g})"
+            .format(
+                self.backbone_diagnostics["head_singular_values"],
+                self.backbone_diagnostics["head_condition"],
+                self.backbone_diagnostics["log_std_min"],
+                self.backbone_diagnostics["log_std_max"],
+                self.backbone_diagnostics["log_std_mean"],
+            )
+        )
+
+    def _backbone_diagnostics(self):
+        with torch.no_grad():
+            singular_values = torch.linalg.svdvals(self.actor.head.weight.detach().float()).cpu()
+            smallest = float(singular_values.min().item())
+            condition = float("inf") if smallest == 0.0 else float(
+                singular_values.max().item() / smallest)
+            log_std = self.actor.log_std.detach().float().cpu()
+        return {
+            "head_singular_values": [float(value) for value in singular_values.tolist()],
+            "head_condition": condition,
+            "log_std_min": float(log_std.min().item()),
+            "log_std_max": float(log_std.max().item()),
+            "log_std_mean": float(log_std.mean().item()),
+        }
 
     def _warm_start_constraint_critic(self, state):
         """Load a base critic while initially ignoring the appended constraint obs."""
         source_state = state.get("critic")
-        if source_state is None:
-            return
+        if not isinstance(source_state, dict):
+            raise ValueError("MAPPO_aaai base checkpoint is missing a valid critic state dictionary.")
         target_state = self.critic.state_dict()
         first_weight_key = "net.0.weight"
-        for key, source in source_state.items():
-            target = target_state.get(key)
-            if target is None:
-                continue
+        missing_critic_keys = sorted(set(target_state) - set(source_state))
+        unexpected_critic_keys = sorted(set(source_state) - set(target_state))
+        if missing_critic_keys or unexpected_critic_keys:
+            raise ValueError(
+                "MAPPO_aaai base checkpoint critic keys mismatch: missing={} unexpected={}"
+                .format(missing_critic_keys, unexpected_critic_keys)
+            )
+        for key, target in target_state.items():
+            source = source_state[key]
             if target.shape == source.shape:
                 target.copy_(source)
                 continue
@@ -341,12 +400,20 @@ class MAPPO:
                     and target.shape[1] >= source.shape[1]):
                 target.zero_()
                 target[:, :source.shape[1]].copy_(source)
+                continue
+            raise ValueError(
+                "MAPPO_aaai base checkpoint critic shape mismatch for {}: source={} target={}"
+                .format(key, tuple(source.shape), tuple(target.shape))
+            )
         self.critic.load_state_dict(target_state)
         if state.get("value_rms") is not None:
             self.value_rms.load_state_dict(state["value_rms"])
 
     def update_obs_rms(self, obs, obs_new):
-        self.obs_rms.update(obs.reshape(-1, self.obs_dim))
+        # A frozen base must keep the normalization coordinate system learned by
+        # the main policy.  Only the newly introduced constraint observations adapt.
+        if not self.actor.use_middle:
+            self.obs_rms.update(obs.reshape(-1, self.obs_dim))
         if self.obs_new_rms is not None:
             self.obs_new_rms.update(obs_new.reshape(-1, self.obs_new_dim))
 
@@ -482,6 +549,8 @@ class MAPPO:
             "log_std": 0.0,
             "actor_grad_norm": 0.0,
             "critic_grad_norm": 0.0,
+            "correction_l2_mean": 0.0,
+            "correction_l2_max": 0.0,
         }
         update_count = 0
 
@@ -498,6 +567,15 @@ class MAPPO:
             metrics["raw_mean_abs"] = float(raw_mean.abs().mean().cpu().item())
             metrics["raw_mean_max_abs"] = float(raw_mean.abs().max().cpu().item())
             metrics["log_std"] = float(log_std.mean().cpu().item())
+            if self.actor.use_middle:
+                obs_flat = obs_t.reshape(batch_size * self.N, self.obs_dim)
+                obs_new_flat = obs_new_t.reshape(batch_size * self.N, self.obs_new_dim)
+                agent_id = torch.arange(
+                    self.N, dtype=torch.long, device=self.device).repeat(batch_size)
+                correction = self.actor.constraint_correction(obs_flat, obs_new_flat, agent_id)
+                correction_l2 = correction.norm(p=2, dim=-1)
+                metrics["correction_l2_mean"] = float(correction_l2.mean().cpu().item())
+                metrics["correction_l2_max"] = float(correction_l2.max().cpu().item())
 
         for _ in range(self.args.ppo_epochs):
             indexes = torch.randperm(

@@ -83,7 +83,8 @@ def _agent_collision(world):
         if not agent.alive:
             continue
         for other in world.agents[index + 1:]:
-            if other.alive and np.linalg.norm(agent.state.p_pos - other.state.p_pos) < 2 * agent.size:
+            if (other.alive and np.linalg.norm(agent.state.p_pos - other.state.p_pos)
+                    < agent.size + other.size):
                 return True
     return False
 
@@ -303,6 +304,10 @@ class MAPPOTrainer:
                     self.writer.add_scalar("MAPPO/log_std", metrics["log_std"], log_step)
                     self.writer.add_scalar("MAPPO/actor_grad_norm", metrics["actor_grad_norm"], log_step)
                     self.writer.add_scalar("MAPPO/critic_grad_norm", metrics["critic_grad_norm"], log_step)
+                    self.writer.add_scalar(
+                        "MAPPO/correction_l2_mean", metrics["correction_l2_mean"], log_step)
+                    self.writer.add_scalar(
+                        "MAPPO/correction_l2_max", metrics["correction_l2_max"], log_step)
             save_final_checkpoint = True
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
