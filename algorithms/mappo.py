@@ -165,7 +165,6 @@ class MAPPOActor(nn.Module):
         if not trains_constraint_head(self.algorithm):
             for param in self.head.parameters():
                 param.requires_grad = False
-        self.log_std.requires_grad = False
 
     def forward(self, obs, obs_new, agent_id):
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
@@ -223,8 +222,21 @@ class MAPPO:
         self.device = args.device
         self.actor = MAPPOActor(args).to(self.device)
         self.critic = MAPPOCritic(args).to(self.device)
-        actor_params = [param for param in self.actor.parameters() if param.requires_grad]
-        self.actor_optimizer = torch.optim.Adam(actor_params, lr=args.lr_a, eps=1e-5)
+        if self.actor.use_middle:
+            actor_network_params = [
+                param for name, param in self.actor.named_parameters()
+                if param.requires_grad and name != "log_std"
+            ]
+            self.actor_optimizer = torch.optim.Adam([
+                {"params": actor_network_params, "lr": args.lr_a},
+                {
+                    "params": [self.actor.log_std],
+                    "lr": getattr(args, "constraint_log_std_lr", 5e-5),
+                },
+            ], eps=1e-5)
+        else:
+            actor_params = [param for param in self.actor.parameters() if param.requires_grad]
+            self.actor_optimizer = torch.optim.Adam(actor_params, lr=args.lr_a, eps=1e-5)
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=args.lr_c, eps=1e-5)
         self.obs_rms = RunningMeanStd((self.obs_dim,))
         self.obs_new_rms = RunningMeanStd((self.obs_new_dim,)) if self.obs_new_dim > 0 else None
@@ -358,11 +370,12 @@ class MAPPO:
             else:
                 raw_action = dist.rsample()
                 action = self.args.max_action * torch.tanh(raw_action)
-            logprob = self._squashed_logprob(dist, raw_action, action).sum()
+            logprob = self._squashed_logprob(dist, raw_action, action).sum(dim=-1)
             value = self.critic(obs_t.unsqueeze(0), obs_new_t.unsqueeze(0)).squeeze(0)
             value = self.value_rms.denormalize_tensor(value)
         action_np = np.asarray(action.cpu().tolist(), dtype=np.float32)
-        result = (action_np, float(logprob.cpu().item()), float(value.cpu().item()))
+        logprob_np = np.asarray(logprob.cpu().tolist(), dtype=np.float32)
+        result = (action_np, logprob_np, float(value.cpu().item()))
         if return_raw_action:
             raw_action_np = np.asarray(raw_action.cpu().tolist(), dtype=np.float32)
             return action_np, raw_action_np, result[1], result[2]
@@ -382,10 +395,29 @@ class MAPPO:
         else:
             raw_action = raw_actions.reshape(batch_size * self.N, self.action_dim)
         logprob = self._squashed_logprob(dist, raw_action, action_flat)
-        logprob = logprob.sum(dim=-1).reshape(batch_size, self.N).sum(dim=-1)
-        entropy = dist.entropy().sum(dim=-1).reshape(batch_size, self.N).sum(dim=-1)
+        logprob = logprob.sum(dim=-1).reshape(batch_size, self.N)
+        entropy = dist.entropy().sum(dim=-1).reshape(batch_size, self.N)
         value = self.critic(obs, obs_new)
         return logprob, entropy, value
+
+    @staticmethod
+    def _ppo_surrogate_loss(new_logprobs, old_logprobs, advantages, clip_coef):
+        if new_logprobs.ndim != 2 or old_logprobs.shape != new_logprobs.shape:
+            raise ValueError(
+                "Per-agent PPO log probabilities must both have shape [batch, agents]; "
+                "got new={} old={}".format(tuple(new_logprobs.shape), tuple(old_logprobs.shape))
+            )
+        if advantages.ndim != 1 or advantages.shape[0] != new_logprobs.shape[0]:
+            raise ValueError(
+                "Team advantages must have shape [batch]; got {} for log probabilities {}"
+                .format(tuple(advantages.shape), tuple(new_logprobs.shape))
+            )
+        log_ratio = new_logprobs - old_logprobs
+        ratio = log_ratio.exp()
+        advantages = advantages.unsqueeze(-1)
+        pg_loss_1 = -advantages * ratio
+        pg_loss_2 = -advantages * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
+        return torch.max(pg_loss_1, pg_loss_2).mean(), log_ratio, ratio
 
     def update(self, rollout):
         obs = rollout["obs"].astype(np.float32)
@@ -398,6 +430,13 @@ class MAPPO:
         old_values = rollout["values"].astype(np.float32)
         returns = rollout["returns"].astype(np.float32)
         advantages = rollout["advantages"].astype(np.float32)
+
+        expected_logprob_shape = (obs.shape[0], self.N)
+        if old_logprobs.shape != expected_logprob_shape:
+            raise ValueError(
+                "MAPPO rollout log probabilities must have shape {}; got {}"
+                .format(expected_logprob_shape, old_logprobs.shape)
+            )
 
         self.update_value_rms(returns)
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
@@ -420,6 +459,8 @@ class MAPPO:
             "entropy": 0.0,
             "approx_kl": 0.0,
             "clip_fraction": 0.0,
+            "ratio_mean": 0.0,
+            "ratio_std": 0.0,
             "explained_variance": 0.0,
             "initial_ratio_error": 0.0,
             "raw_mean_abs": 0.0,
@@ -451,13 +492,12 @@ class MAPPO:
                 mb_idx = indexes[start:start + self.args.mini_batch_size]
                 new_logprob, entropy, value = self.evaluate_actions(
                     obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx], raw_actions_t[mb_idx])
-                log_ratio = new_logprob - old_logprobs_t[mb_idx]
-                ratio = log_ratio.exp()
-
-                pg_loss_1 = -advantages_t[mb_idx] * ratio
-                pg_loss_2 = -advantages_t[mb_idx] * torch.clamp(
-                    ratio, 1 - self.args.clip_coef, 1 + self.args.clip_coef)
-                policy_loss = torch.max(pg_loss_1, pg_loss_2).mean()
+                policy_loss, log_ratio, ratio = self._ppo_surrogate_loss(
+                    new_logprob,
+                    old_logprobs_t[mb_idx],
+                    advantages_t[mb_idx],
+                    self.args.clip_coef,
+                )
                 value_pred_clipped = normalized_old_values_t[mb_idx] + torch.clamp(
                     value - normalized_old_values_t[mb_idx],
                     -self.args.value_clip_coef,
@@ -493,12 +533,16 @@ class MAPPO:
                 with torch.no_grad():
                     approx_kl = ((ratio - 1) - log_ratio).mean()
                     clip_fraction = (torch.abs(ratio - 1.0) > self.args.clip_coef).float().mean()
+                    ratio_mean = ratio.mean()
+                    ratio_std = ratio.std(unbiased=False)
 
                 metrics["policy_loss"] += float(policy_loss.detach().cpu().item())
                 metrics["value_loss"] += float(value_loss.detach().cpu().item())
                 metrics["entropy"] += float(entropy_loss.detach().cpu().item())
                 metrics["approx_kl"] += float(approx_kl.detach().cpu().item())
                 metrics["clip_fraction"] += float(clip_fraction.detach().cpu().item())
+                metrics["ratio_mean"] += float(ratio_mean.detach().cpu().item())
+                metrics["ratio_std"] += float(ratio_std.detach().cpu().item())
                 metrics["actor_grad_norm"] += float(actor_grad_norm.detach().cpu().item())
                 metrics["critic_grad_norm"] += float(critic_grad_norm.detach().cpu().item())
                 update_count += 1
@@ -506,7 +550,7 @@ class MAPPO:
         if update_count > 0:
             averaged_keys = (
                 "policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction",
-                "actor_grad_norm", "critic_grad_norm",
+                "ratio_mean", "ratio_std", "actor_grad_norm", "critic_grad_norm",
             )
             for key in averaged_keys:
                 metrics[key] /= update_count

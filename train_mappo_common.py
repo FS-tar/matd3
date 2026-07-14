@@ -219,6 +219,8 @@ class MAPPOTrainer:
                     self.writer.add_scalar("MAPPO/entropy", metrics["entropy"], log_step)
                     self.writer.add_scalar("MAPPO/approx_kl", metrics["approx_kl"], log_step)
                     self.writer.add_scalar("MAPPO/clip_fraction", metrics["clip_fraction"], log_step)
+                    self.writer.add_scalar("MAPPO/ratio_mean", metrics["ratio_mean"], log_step)
+                    self.writer.add_scalar("MAPPO/ratio_std", metrics["ratio_std"], log_step)
                     self.writer.add_scalar("MAPPO/explained_variance", metrics["explained_variance"], log_step)
                     self.writer.add_scalar("MAPPO/initial_ratio_error", metrics["initial_ratio_error"], log_step)
                     self.writer.add_scalar("MAPPO/raw_mean_abs", metrics["raw_mean_abs"], log_step)
@@ -615,9 +617,15 @@ def run_mappo_curriculum(base_args, method, argv):
     return write_curriculum_curve(method, output_root, stage_results, all_points)
 
 
+def get_mappo_config():
+    parser = get_config()
+    parser.set_defaults(gamma=0.99)
+    return parser
+
+
 def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint_checkpoint=False,
                        curriculum_method=None):
-    parser = get_config()
+    parser = get_mappo_config()
     args = parser.parse_args()
     argv = sys.argv[1:]
     if curriculum_method is not None and not has_cli_arg(argv, "--algorithm"):

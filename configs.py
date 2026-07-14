@@ -138,6 +138,8 @@ def _get_algorithm_config(parser: argparse.ArgumentParser):
     group.add_argument("--use_noise_decay", type=str2bool, default=True, help="Whether to decay the noise_std")
     group.add_argument("--lr_a", type=float, default=5e-4, help="Learning rate of actor")
     group.add_argument("--lr_c", type=float, default=5e-4, help="Learning rate of critic")
+    group.add_argument("--constraint_log_std_lr", type=float, default=5e-5,
+                       help="Learning rate of MAPPO log_std during constraint adaptation")
     group.add_argument("--gamma", type=float, default=0.95, help="Discount factor")
     group.add_argument("--tau", type=float, default=0.01, help="Softly update the target network")
     group.add_argument("--use_orthogonal_init", type=str2bool, default=True, help="Orthogonal initialization")

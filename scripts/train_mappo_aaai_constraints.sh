@@ -36,6 +36,7 @@ DEFAULT_SHARED_ARGS="\
 --ppo_epochs 5 \
 --lr_a 5e-4 \
 --lr_c 5e-4 \
+--gamma 0.99 \
 --worker_torch_threads 1"
 
 DEFAULT_BASE_ARGS="--obstacle_num 0 ${DEFAULT_SHARED_ARGS}"

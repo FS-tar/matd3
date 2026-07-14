@@ -8,6 +8,8 @@ import torch
 from torch.distributions import Normal
 
 from algorithms.mappo import CONSTRAINT_ADAPTER_VERSION, MAPPO
+from configs import get_config
+from train_mappo_common import get_mappo_config
 
 
 def make_args(algorithm, obs_new_dim):
@@ -23,6 +25,7 @@ def make_args(algorithm, obs_new_dim):
         device=torch.device("cpu"),
         lr_a=3e-4,
         lr_c=5e-4,
+        constraint_log_std_lr=5e-5,
         ppo_epochs=2,
         mini_batch_size=4,
         clip_coef=0.2,
@@ -51,12 +54,14 @@ class MAPPOTransferTest(unittest.TestCase):
         torch.save(base.state_dict(), os.path.join(directory, "mappo.pth"))
         return base
 
-    def test_constraint_actor_uses_random_direct_middle_only(self):
-        actor = MAPPO(make_args("MAPPO_aaai_cbf", 2)).actor
+    def test_constraint_actor_uses_random_direct_middle_and_trainable_log_std(self):
+        policy = MAPPO(make_args("MAPPO_aaai_cbf", 2))
+        actor = policy.actor
         self.assertTrue(all(not p.requires_grad for p in actor.base.parameters()))
         self.assertTrue(all(not p.requires_grad for p in actor.head.parameters()))
         self.assertTrue(all(p.requires_grad for p in actor.middle.parameters()))
-        self.assertFalse(actor.log_std.requires_grad)
+        self.assertTrue(actor.log_std.requires_grad)
+        self.assertEqual([group["lr"] for group in policy.actor_optimizer.param_groups], [3e-4, 5e-5])
 
         obs = torch.randn(4, 3)
         obs_new = torch.randn(4, 2)
@@ -113,14 +118,63 @@ class MAPPOTransferTest(unittest.TestCase):
             raw_action = dist.rsample()
             action = policy.args.max_action * torch.tanh(raw_action)
             rollout_logprob = policy._squashed_logprob(dist, raw_action, action)
-            rollout_logprob = rollout_logprob.sum(dim=-1).reshape(1, policy.N).sum(dim=-1)
+            rollout_logprob = rollout_logprob.sum(dim=-1).reshape(1, policy.N)
             evaluated_logprob, _, _ = policy.evaluate_actions(
                 obs,
                 obs_new,
                 action.reshape(1, policy.N, policy.action_dim),
                 raw_action.reshape(1, policy.N, policy.action_dim),
             )
+        self.assertEqual(tuple(rollout_logprob.shape), (1, policy.N))
+        self.assertEqual(tuple(evaluated_logprob.shape), (1, policy.N))
         self.assertTrue(torch.allclose(rollout_logprob, evaluated_logprob, atol=1e-6))
+
+    def test_probability_shapes_match_for_baseline_and_constraint(self):
+        for algorithm, obs_new_dim in (("MAPPO", 0), ("MAPPO_aaai_speed", 2)):
+            with self.subTest(algorithm=algorithm):
+                policy = MAPPO(make_args(algorithm, obs_new_dim))
+                batch_size = 3
+                obs = torch.randn(batch_size, policy.N, policy.obs_dim)
+                obs_new = torch.randn(batch_size, policy.N, policy.obs_new_dim)
+                with torch.no_grad():
+                    mean, log_std = policy.actor_distribution(obs, obs_new)
+                    dist = Normal(mean, log_std.exp())
+                    raw_actions = dist.rsample()
+                    actions = policy.args.max_action * torch.tanh(raw_actions)
+                    logprobs, entropy, values = policy.evaluate_actions(
+                        obs,
+                        obs_new,
+                        actions.reshape(batch_size, policy.N, policy.action_dim),
+                        raw_actions.reshape(batch_size, policy.N, policy.action_dim),
+                    )
+                self.assertEqual(tuple(logprobs.shape), (batch_size, policy.N))
+                self.assertEqual(tuple(entropy.shape), (batch_size, policy.N))
+                self.assertEqual(tuple(values.shape), (batch_size,))
+                _, sampled_logprobs, _ = policy.act_normalized(
+                    np.asarray(obs[0].tolist(), dtype=np.float32),
+                    np.asarray(obs_new[0].tolist(), dtype=np.float32),
+                )
+                self.assertEqual(sampled_logprobs.shape, (policy.N,))
+
+    def test_mappo_gamma_default_does_not_change_shared_config_default(self):
+        self.assertAlmostEqual(get_mappo_config().parse_args([]).gamma, 0.99)
+        self.assertAlmostEqual(get_mappo_config().parse_args(["--gamma", "0.95"]).gamma, 0.95)
+        self.assertAlmostEqual(get_config().parse_args([]).gamma, 0.95)
+
+    def test_per_agent_ratio_does_not_clip_small_individual_changes(self):
+        agent_count = 4
+        new_logprobs = torch.full((2, agent_count), float(np.log(1.05)))
+        old_logprobs = torch.zeros_like(new_logprobs)
+        advantages = torch.ones(2)
+
+        loss, _, ratio = MAPPO._ppo_surrogate_loss(
+            new_logprobs, old_logprobs, advantages, clip_coef=0.2)
+
+        self.assertTrue(torch.allclose(ratio, torch.full_like(ratio, 1.05)))
+        self.assertAlmostEqual(float(loss.item()), -1.05, places=6)
+        self.assertGreater(1.05 ** agent_count, 1.2)
+        per_agent_clip_fraction = (torch.abs(ratio - 1.0) > 0.2).float().mean()
+        self.assertEqual(float(per_agent_clip_fraction.item()), 0.0)
 
     def test_constraint_ppo_update_is_finite_and_starts_at_ratio_one(self):
         policy = MAPPO(make_args("MAPPO_aaai_cbf", 2))
@@ -133,8 +187,16 @@ class MAPPOTransferTest(unittest.TestCase):
             raw_actions = dist.rsample()
             actions = policy.args.max_action * torch.tanh(raw_actions)
             logprobs = policy._squashed_logprob(dist, raw_actions, actions)
-            logprobs = logprobs.sum(dim=-1).reshape(batch_size, policy.N).sum(dim=-1)
+            logprobs = logprobs.sum(dim=-1).reshape(batch_size, policy.N)
             values = policy.value_rms.denormalize_tensor(policy.critic(obs, obs_new))
+
+        base_before = {name: value.detach().clone() for name, value in policy.actor.base.state_dict().items()}
+        head_before = {name: value.detach().clone() for name, value in policy.actor.head.state_dict().items()}
+        middle_before = {
+            name: value.detach().clone() for name, value in policy.actor.middle.state_dict().items()
+        }
+        log_std_before = policy.actor.log_std.detach().clone()
+        critic_before = {name: value.detach().clone() for name, value in policy.critic.state_dict().items()}
 
         rollout = {
             "obs": np.asarray(obs.tolist(), dtype=np.float32),
@@ -153,6 +215,25 @@ class MAPPOTransferTest(unittest.TestCase):
         metrics = policy.update(rollout)
         self.assertLess(metrics["initial_ratio_error"], 1e-4)
         self.assertTrue(all(np.isfinite(value) for value in metrics.values()))
+        self.assertEqual(set(metrics), {
+            "policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction",
+            "ratio_mean", "ratio_std", "explained_variance", "initial_ratio_error",
+            "raw_mean_abs", "raw_mean_max_abs", "action_abs", "log_std",
+            "actor_grad_norm", "critic_grad_norm",
+        })
+        for name, value in policy.actor.base.state_dict().items():
+            self.assertTrue(torch.equal(value, base_before[name]))
+        for name, value in policy.actor.head.state_dict().items():
+            self.assertTrue(torch.equal(value, head_before[name]))
+        self.assertTrue(any(
+            not torch.equal(value, middle_before[name])
+            for name, value in policy.actor.middle.state_dict().items()
+        ))
+        self.assertFalse(torch.equal(policy.actor.log_std.detach(), log_std_before))
+        self.assertTrue(any(
+            not torch.equal(value, critic_before[name])
+            for name, value in policy.critic.state_dict().items()
+        ))
 
 
 if __name__ == "__main__":
