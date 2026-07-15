@@ -11,7 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
-CONSTRAINT_ADAPTER_VERSION = 2
+CONSTRAINT_ADAPTER_VERSION = 3
 INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
@@ -132,13 +132,17 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
-                # The randomly initialized adapter learns a signed correction to the
-                # frozen main-policy features.  Keeping the final layer linear is
-                # important: constraints must be able to correct in either direction.
+                # The randomly initialized adapter is the constraint policy.  It
+                # directly produces the final action mean;
+                # main features and the main action are guidance inputs rather than
+                # an additive bypass, so the constraint policy remains dominant.
                 self.middle = nn.Sequential(
-                    nn.Linear(self.hidden_dim + self.obs_new_dim, self.hidden_dim),
+                    nn.Linear(
+                        self.hidden_dim + self.obs_new_dim + self.action_dim,
+                        self.hidden_dim,
+                    ),
                     nn.ReLU(),
-                    nn.Linear(self.hidden_dim, self.hidden_dim),
+                    nn.Linear(self.hidden_dim, self.action_dim),
                 )
             self.head = nn.Linear(self.hidden_dim, self.action_dim)
             if not self.use_middle:
@@ -159,9 +163,8 @@ class MAPPOActor(nn.Module):
         if self.use_split:
             orthogonal_init(self.head, gain=self.actor_output_gain)
             if self.use_middle:
-                # Keep the adapter random and signed, but start with a small residual.
-                # This reuses the existing actor output gain rather than introducing a
-                # new constraint-specific scaling hyperparameter.
+                # Reuse actor_output_gain to control the random constraint policy's
+                # output scale without adding another hyperparameter.
                 orthogonal_init(self.middle[-1], gain=self.actor_output_gain)
         else:
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
@@ -182,9 +185,9 @@ class MAPPOActor(nn.Module):
         if self.use_split:
             features = self.base(x)
             if self.use_middle:
-                middle_input = torch.cat([features, obs_new], dim=-1)
-                features = features + self.middle(middle_input)
-            mean = self.head(features)
+                mean, _ = self._constraint_outputs_from_features(features, obs_new)
+            else:
+                mean = self.head(features)
         else:
             if self.use_constraint_obs:
                 x = torch.cat([x, obs_new], dim=-1)
@@ -192,13 +195,23 @@ class MAPPOActor(nn.Module):
         log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
         return mean, log_std
 
-    def constraint_correction(self, obs, obs_new, agent_id):
-        """Return the feature-space residual produced by the constraint adapter."""
+    def _constraint_outputs_from_features(self, features, obs_new):
+        main_mean = self.head(features)
+        middle_input = torch.cat([features, obs_new, main_mean], dim=-1)
+        return self.middle(middle_input), main_mean
+
+    def constraint_outputs(self, obs, obs_new, agent_id):
+        """Return the random-policy mean and the frozen main-policy guidance mean."""
         if not self.use_middle:
-            raise RuntimeError("constraint_correction is only available for constraint actors")
+            raise RuntimeError("constraint_outputs is only available for constraint actors")
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
         features = self.base(torch.cat([obs, one_hot], dim=-1))
-        return self.middle(torch.cat([features, obs_new], dim=-1))
+        return self._constraint_outputs_from_features(features, obs_new)
+
+    def constraint_correction(self, obs, obs_new, agent_id):
+        """Return the action-space deviation from the main-policy guidance."""
+        constraint_mean, main_mean = self.constraint_outputs(obs, obs_new, agent_id)
+        return constraint_mean - main_mean
 
 
 class MAPPOCritic(nn.Module):
@@ -292,7 +305,8 @@ class MAPPO:
             if adapter_version != CONSTRAINT_ADAPTER_VERSION:
                 raise ValueError(
                     "Unsupported MAPPO constraint adapter version {}. Expected {}. "
-                    "Direct-middle checkpoints cannot be resumed as residual-middle policies."
+                    "Checkpoints from another adapter architecture cannot be resumed as "
+                    "main-action-guided constraint policies."
                     .format(adapter_version, CONSTRAINT_ADAPTER_VERSION)
                 )
         self.actor.load_state_dict(state["actor"])

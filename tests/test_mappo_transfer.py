@@ -136,7 +136,7 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertEqual(baseline_metrics, ours_metrics)
         self._assert_paired_main_parameters_equal(baseline, ours)
 
-    def test_constraint_actor_uses_random_signed_residual_and_trainable_log_std(self):
+    def test_constraint_actor_is_random_dominant_with_main_action_guidance(self):
         policy = MAPPO(make_args("MAPPO_aaai_cbf", 2))
         actor = policy.actor
         self.assertTrue(all(not p.requires_grad for p in actor.base.parameters()))
@@ -156,19 +156,17 @@ class MAPPOTransferTest(unittest.TestCase):
         agent_id = torch.tensor([0, 1, 0, 1])
         one_hot = torch.nn.functional.one_hot(agent_id, num_classes=2).float()
         base_features = actor.base(torch.cat([obs, one_hot], dim=-1))
-        correction = actor.middle(torch.cat([base_features, obs_new], dim=-1))
+        main_mean = actor.head(base_features)
+        expected_mean = actor.middle(torch.cat([base_features, obs_new, main_mean], dim=-1))
         mean, _ = actor(obs, obs_new, agent_id)
 
-        expected_mean = actor.head(base_features + correction)
-        main_mean = actor.head(base_features)
-        projected_correction = torch.nn.functional.linear(
-            correction, actor.head.weight, bias=None)
         self.assertIsInstance(actor.middle[-1], torch.nn.Linear)
+        self.assertEqual(actor.middle[-1].out_features, actor.action_dim)
         self.assertTrue(torch.allclose(mean, expected_mean))
-        self.assertTrue(torch.allclose(mean, main_mean + projected_correction, atol=1e-7))
         self.assertFalse(torch.allclose(mean, main_mean))
-        self.assertFalse(torch.allclose(mean, actor.head(correction)))
-        self.assertGreater(float(correction.norm().item()), 0.0)
+        correction = actor.constraint_correction(obs, obs_new, agent_id)
+        self.assertTrue(torch.allclose(correction, mean - main_mean))
+        self.assertGreater(float(mean.norm().item()), 0.0)
         self.assertGreater(sum(p.detach().abs().sum().item() for p in actor.middle.parameters()), 0.0)
 
     def test_base_critic_is_preserved_when_constraint_input_is_appended(self):
@@ -192,14 +190,14 @@ class MAPPOTransferTest(unittest.TestCase):
             self.assertTrue(torch.equal(
                 base.actor.log_std.detach(), torch.full_like(base.actor.log_std, 2.003)))
 
-    def test_residual_middle_checkpoint_has_version_and_old_one_is_rejected(self):
+    def test_guided_constraint_checkpoint_has_version_and_old_one_is_rejected(self):
         policy = MAPPO(make_args("MAPPO_aaai_angle", 2))
         state = policy.state_dict()
         self.assertEqual(state["constraint_adapter_version"], CONSTRAINT_ADAPTER_VERSION)
 
         old_state = dict(state)
         old_state.pop("constraint_adapter_version")
-        with self.assertRaisesRegex(ValueError, "Direct-middle checkpoints"):
+        with self.assertRaisesRegex(ValueError, "another adapter architecture"):
             policy.load_state_dict(old_state)
 
         with tempfile.TemporaryDirectory() as directory:
