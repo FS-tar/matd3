@@ -155,12 +155,22 @@ class MAPPOTransferTest(unittest.TestCase):
         obs_new = torch.randn(4, 2)
         agent_id = torch.tensor([0, 1, 0, 1])
         one_hot = torch.nn.functional.one_hot(agent_id, num_classes=2).float()
-        base_features = actor.base(torch.cat([obs, one_hot], dim=-1))
+        actor_input = torch.cat([obs, one_hot], dim=-1)
+        base_features = actor.base(actor_input)
         main_mean = actor.head(base_features)
-        expected_mean = actor.middle(torch.cat([base_features, obs_new, main_mean], dim=-1))
+        middle_input = torch.cat(
+            [actor_input, obs_new, base_features, main_mean], dim=-1)
+        expected_mean = actor.middle(middle_input)
         mean, _ = actor(obs, obs_new, agent_id)
 
         self.assertIsInstance(actor.middle[-1], torch.nn.Linear)
+        self.assertEqual(
+            actor.middle[0].in_features,
+            actor.obs_dim + actor.N + actor.obs_new_dim
+            + actor.hidden_dim + actor.action_dim,
+        )
+        self.assertEqual(
+            sum(isinstance(layer, torch.nn.Linear) for layer in actor.middle), 3)
         self.assertEqual(actor.middle[-1].out_features, actor.action_dim)
         self.assertTrue(torch.allclose(mean, expected_mean))
         self.assertFalse(torch.allclose(mean, main_mean))

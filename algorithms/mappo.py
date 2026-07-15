@@ -11,7 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
-CONSTRAINT_ADAPTER_VERSION = 3
+CONSTRAINT_ADAPTER_VERSION = 4
 INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
@@ -132,15 +132,18 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
-                # The randomly initialized adapter is the constraint policy.  It
-                # directly produces the final action mean;
-                # main features and the main action are guidance inputs rather than
-                # an additive bypass, so the constraint policy remains dominant.
+                # The randomly initialized adapter is the constraint policy.  Give
+                # it every input available to the baseline actor, then append main
+                # features and the main action as optional transfer guidance.  The
+                # final action has no additive main-policy bypass.
                 self.middle = nn.Sequential(
                     nn.Linear(
-                        self.hidden_dim + self.obs_new_dim + self.action_dim,
+                        self.obs_dim + self.N + self.obs_new_dim
+                        + self.hidden_dim + self.action_dim,
                         self.hidden_dim,
                     ),
+                    nn.ReLU(),
+                    nn.Linear(self.hidden_dim, self.hidden_dim),
                     nn.ReLU(),
                     nn.Linear(self.hidden_dim, self.action_dim),
                 )
@@ -185,7 +188,7 @@ class MAPPOActor(nn.Module):
         if self.use_split:
             features = self.base(x)
             if self.use_middle:
-                mean, _ = self._constraint_outputs_from_features(features, obs_new)
+                mean, _ = self._constraint_outputs_from_features(x, features, obs_new)
             else:
                 mean = self.head(features)
         else:
@@ -195,9 +198,10 @@ class MAPPOActor(nn.Module):
         log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
         return mean, log_std
 
-    def _constraint_outputs_from_features(self, features, obs_new):
+    def _constraint_outputs_from_features(self, actor_input, features, obs_new):
         main_mean = self.head(features)
-        middle_input = torch.cat([features, obs_new, main_mean], dim=-1)
+        middle_input = torch.cat(
+            [actor_input, obs_new, features, main_mean], dim=-1)
         return self.middle(middle_input), main_mean
 
     def constraint_outputs(self, obs, obs_new, agent_id):
@@ -205,8 +209,9 @@ class MAPPOActor(nn.Module):
         if not self.use_middle:
             raise RuntimeError("constraint_outputs is only available for constraint actors")
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
-        features = self.base(torch.cat([obs, one_hot], dim=-1))
-        return self._constraint_outputs_from_features(features, obs_new)
+        actor_input = torch.cat([obs, one_hot], dim=-1)
+        features = self.base(actor_input)
+        return self._constraint_outputs_from_features(actor_input, features, obs_new)
 
     def constraint_correction(self, obs, obs_new, agent_id):
         """Return the action-space deviation from the main-policy guidance."""
