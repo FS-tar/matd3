@@ -11,7 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
-CONSTRAINT_ADAPTER_VERSION = 4
+CONSTRAINT_ADAPTER_VERSION = 5
 INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
@@ -120,6 +120,7 @@ class MAPPOActor(nn.Module):
         self.hidden_dim = args.hidden_dim
         self.max_action = args.max_action
         self.actor_output_gain = getattr(args, "actor_output_gain", 0.1)
+        self.baseline_input_dim = self.obs_dim + self.N + self.obs_new_dim
         self.use_split = is_aaai_algorithm(args.algorithm)
         self.use_middle = self.use_split and has_constraint_layer(args.algorithm)
         self.use_constraint_obs = has_constraint_layer(args.algorithm)
@@ -169,11 +170,47 @@ class MAPPOActor(nn.Module):
                 # Reuse actor_output_gain to control the random constraint policy's
                 # output scale without adding another hyperparameter.
                 orthogonal_init(self.middle[-1], gain=self.actor_output_gain)
+                self._initialize_guided_middle(args)
         else:
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
             orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
         if self.use_middle:
             self.freeze_constraint_backbone()
+
+    def _initialize_guided_middle(self, args):
+        """Match the baseline actor initialization and add small main guidance."""
+        seed = getattr(args, "seed", None)
+        if seed is not None:
+            # Recreate the exact baseline MAPPO constraint actor initialization in
+            # an isolated RNG scope.  Extra guidance columns are handled below, so
+            # they cannot perturb the baseline-aligned subnetwork.
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed))
+                reference = mlp(
+                    self.baseline_input_dim,
+                    self.hidden_dim,
+                    self.action_dim,
+                    output_gain=self.actor_output_gain,
+                )
+                reference.apply(orthogonal_init)
+                orthogonal_init(reference[-1], gain=self.actor_output_gain)
+            with torch.no_grad():
+                self.middle[0].weight[:, :self.baseline_input_dim].copy_(
+                    reference[0].weight)
+                self.middle[0].bias.copy_(reference[0].bias)
+                self.middle[2].load_state_dict(reference[2].state_dict())
+                self.middle[4].load_state_dict(reference[4].state_dict())
+
+        guidance_weight = self.middle[0].weight[:, self.baseline_input_dim:]
+        # Main features/action are useful hints, but must not dominate the aligned
+        # random policy at initialization.  Keep them nonzero so PPO can exploit
+        # guidance immediately, using the existing output-gain scale.
+        if seed is None:
+            nn.init.orthogonal_(guidance_weight, gain=self.actor_output_gain)
+        else:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed) + 3000017)
+                nn.init.orthogonal_(guidance_weight, gain=self.actor_output_gain)
 
     def freeze_constraint_backbone(self):
         for param in self.base.parameters():
@@ -384,7 +421,8 @@ class MAPPO:
         print(
             "Loaded MAPPO_aaai backbone: head_singular_values={}, "
             "head_condition={:.6g}, source_log_std={}, "
-            "constraint_log_std=[{:.6g}, {:.6g}] (mean={:.6g})"
+            "constraint_log_std=[{:.6g}, {:.6g}] (mean={:.6g}), "
+            "guidance_weight_norm={:.6g}"
             .format(
                 self.backbone_diagnostics["head_singular_values"],
                 self.backbone_diagnostics["head_condition"],
@@ -392,6 +430,7 @@ class MAPPO:
                 self.backbone_diagnostics["log_std_min"],
                 self.backbone_diagnostics["log_std_max"],
                 self.backbone_diagnostics["log_std_mean"],
+                self.backbone_diagnostics["guidance_weight_norm"],
             )
         )
 
@@ -402,12 +441,15 @@ class MAPPO:
             condition = float("inf") if smallest == 0.0 else float(
                 singular_values.max().item() / smallest)
             log_std = self.actor.log_std.detach().float().cpu()
+            guidance_weight = self.actor.middle[0].weight[
+                :, self.actor.baseline_input_dim:].detach().float().cpu()
         return {
             "head_singular_values": [float(value) for value in singular_values.tolist()],
             "head_condition": condition,
             "log_std_min": float(log_std.min().item()),
             "log_std_max": float(log_std.max().item()),
             "log_std_mean": float(log_std.mean().item()),
+            "guidance_weight_norm": float(guidance_weight.norm().item()),
         }
 
     def _warm_start_constraint_critic(self, state):

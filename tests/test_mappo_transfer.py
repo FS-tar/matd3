@@ -179,6 +179,44 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertGreater(float(mean.norm().item()), 0.0)
         self.assertGreater(sum(p.detach().abs().sum().item() for p in actor.middle.parameters()), 0.0)
 
+    def test_guided_middle_initialization_matches_baseline_policy(self):
+        seed = 13579
+        torch.manual_seed(seed)
+        baseline = MAPPO(make_args("MAPPO_speed", 2, seed=seed))
+        torch.manual_seed(seed)
+        guided = MAPPO(make_args("MAPPO_aaai_speed", 2, seed=seed))
+
+        baseline_layers = (baseline.actor.actor[0], baseline.actor.actor[2], baseline.actor.actor[4])
+        guided_layers = (guided.actor.middle[0], guided.actor.middle[2], guided.actor.middle[4])
+        baseline_input_dim = guided.actor.baseline_input_dim
+        self.assertTrue(torch.equal(
+            guided_layers[0].weight[:, :baseline_input_dim], baseline_layers[0].weight))
+        self.assertTrue(torch.equal(guided_layers[0].bias, baseline_layers[0].bias))
+        for baseline_layer, guided_layer in zip(baseline_layers[1:], guided_layers[1:]):
+            self.assertTrue(torch.equal(guided_layer.weight, baseline_layer.weight))
+            self.assertTrue(torch.equal(guided_layer.bias, baseline_layer.bias))
+
+        guidance_weight = guided_layers[0].weight[:, baseline_input_dim:]
+        self.assertGreater(float(guidance_weight.norm().item()), 0.0)
+        guidance_singular_values = torch.linalg.svdvals(guidance_weight.detach())
+        self.assertTrue(torch.allclose(
+            guidance_singular_values,
+            torch.full_like(guidance_singular_values, guided.actor.actor_output_gain),
+            atol=1e-6,
+        ))
+
+        obs = torch.randn(5, guided.N, guided.obs_dim)
+        obs_new = torch.randn(5, guided.N, guided.obs_new_dim)
+        with torch.no_grad():
+            original_guidance = guidance_weight.clone()
+            guidance_weight.zero_()
+            baseline_mean, _ = baseline.actor_distribution(obs, obs_new)
+            guided_without_guidance, _ = guided.actor_distribution(obs, obs_new)
+            guidance_weight.copy_(original_guidance)
+            guided_with_guidance, _ = guided.actor_distribution(obs, obs_new)
+        self.assertTrue(torch.equal(guided_without_guidance, baseline_mean))
+        self.assertFalse(torch.equal(guided_with_guidance, baseline_mean))
+
     def test_base_critic_is_preserved_when_constraint_input_is_appended(self):
         with tempfile.TemporaryDirectory() as directory:
             base = self._make_base_checkpoint(directory)
