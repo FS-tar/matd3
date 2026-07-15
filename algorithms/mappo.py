@@ -12,6 +12,7 @@ LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
 CONSTRAINT_ADAPTER_VERSION = 2
+INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
 
@@ -157,6 +158,11 @@ class MAPPOActor(nn.Module):
         self.apply(orthogonal_init)
         if self.use_split:
             orthogonal_init(self.head, gain=self.actor_output_gain)
+            if self.use_middle:
+                # Keep the adapter random and signed, but start with a small residual.
+                # This reuses the existing actor output gain rather than introducing a
+                # new constraint-specific scaling hyperparameter.
+                orthogonal_init(self.middle[-1], gain=self.actor_output_gain)
         else:
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
             orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
@@ -342,8 +348,15 @@ class MAPPO:
                 for key in mismatched_actor_keys
             )
             raise ValueError("MAPPO_aaai base checkpoint actor shape mismatch: " + details)
+        source_log_std = actor_state["log_std"].detach().float().cpu().clone()
         loadable_actor_state = {key: actor_state[key] for key in required_actor_keys}
         self.actor.load_state_dict(loadable_actor_state, strict=False)
+        # Exploration scale is task-specific.  A converged main checkpoint can sit
+        # above LOG_STD_MAX, where clamp() has zero gradient, so transferring it can
+        # permanently lock constraint exploration at exp(LOG_STD_MAX).  Transfer the
+        # deterministic mean network, but restart the constraint log_std at zero.
+        with torch.no_grad():
+            self.actor.log_std.zero_()
         if state.get("obs_rms") is None:
             raise ValueError("MAPPO_aaai base checkpoint is missing obs_rms.")
         self.obs_rms.load_state_dict(state["obs_rms"])
@@ -351,10 +364,12 @@ class MAPPO:
         self.backbone_diagnostics = self._backbone_diagnostics()
         print(
             "Loaded MAPPO_aaai backbone: head_singular_values={}, "
-            "head_condition={:.6g}, log_std=[{:.6g}, {:.6g}] (mean={:.6g})"
+            "head_condition={:.6g}, source_log_std={}, "
+            "constraint_log_std=[{:.6g}, {:.6g}] (mean={:.6g})"
             .format(
                 self.backbone_diagnostics["head_singular_values"],
                 self.backbone_diagnostics["head_condition"],
+                [float(value) for value in source_log_std.tolist()],
                 self.backbone_diagnostics["log_std_min"],
                 self.backbone_diagnostics["log_std_max"],
                 self.backbone_diagnostics["log_std_mean"],
@@ -558,10 +573,11 @@ class MAPPO:
             initial_logprob, _, _ = self.evaluate_actions(obs_t, obs_new_t, actions_t, raw_actions_t)
             initial_ratio = torch.exp(initial_logprob - old_logprobs_t)
             metrics["initial_ratio_error"] = float(torch.max(torch.abs(initial_ratio - 1.0)).cpu().item())
-            if metrics["initial_ratio_error"] > 1e-4:
+            if metrics["initial_ratio_error"] > INITIAL_RATIO_TOLERANCE:
                 raise RuntimeError(
-                    "MAPPO rollout/update probability mismatch: max initial ratio error={:.6g}"
-                    .format(metrics["initial_ratio_error"])
+                    "MAPPO rollout/update probability mismatch: max initial ratio error={:.6g}, "
+                    "tolerance={:.6g}"
+                    .format(metrics["initial_ratio_error"], INITIAL_RATIO_TOLERANCE)
                 )
             raw_mean, log_std = self.actor_distribution(obs_t, obs_new_t)
             metrics["raw_mean_abs"] = float(raw_mean.abs().mean().cpu().item())

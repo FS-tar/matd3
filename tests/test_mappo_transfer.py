@@ -48,6 +48,8 @@ class MAPPOTransferTest(unittest.TestCase):
 
     def _make_base_checkpoint(self, directory):
         base = MAPPO(make_args("MAPPO_aaai", 0))
+        with torch.no_grad():
+            base.actor.log_std.fill_(2.003)
         base.obs_rms.mean = np.array([0.5, -0.25, 0.75])
         base.obs_rms.var = np.array([2.0, 3.0, 4.0])
         base.obs_rms.count = 100.0
@@ -142,6 +144,12 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertTrue(all(p.requires_grad for p in actor.middle.parameters()))
         self.assertTrue(actor.log_std.requires_grad)
         self.assertEqual([group["lr"] for group in policy.actor_optimizer.param_groups], [3e-4, 5e-5])
+        middle_output_singular_values = torch.linalg.svdvals(actor.middle[-1].weight.detach())
+        self.assertTrue(torch.allclose(
+            middle_output_singular_values,
+            torch.full_like(middle_output_singular_values, actor.actor_output_gain),
+            atol=1e-6,
+        ))
 
         obs = torch.randn(4, 3)
         obs_new = torch.randn(4, 2)
@@ -179,6 +187,10 @@ class MAPPOTransferTest(unittest.TestCase):
             self.assertTrue(torch.allclose(base_value, transferred_value, atol=1e-6))
             self.assertTrue(np.allclose(base.value_rms.mean, constraint.value_rms.mean))
             self.assertTrue(np.allclose(base.obs_rms.mean, constraint.obs_rms.mean))
+            self.assertTrue(torch.equal(
+                constraint.actor.log_std.detach(), torch.zeros_like(constraint.actor.log_std)))
+            self.assertTrue(torch.equal(
+                base.actor.log_std.detach(), torch.full_like(base.actor.log_std, 2.003)))
 
     def test_residual_middle_checkpoint_has_version_and_old_one_is_rejected(self):
         policy = MAPPO(make_args("MAPPO_aaai_angle", 2))
