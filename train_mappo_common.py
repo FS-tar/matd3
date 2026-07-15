@@ -1,5 +1,6 @@
 import copy
 import csv
+import json
 import multiprocessing as mp
 import os
 import random
@@ -502,6 +503,19 @@ class MAPPOTrainer:
         os.makedirs(self.model_path, exist_ok=True)
         os.makedirs(self.data_path, exist_ok=True)
         os.makedirs(self.run_path, exist_ok=True)
+        self.save_config()
+
+    def save_config(self):
+        """Save the fully resolved arguments used by this training stage."""
+        config = {}
+        for key, value in sorted(vars(self.args).items()):
+            if value is None or isinstance(value, (bool, int, float, str)):
+                config[key] = value
+            else:
+                config[key] = str(value)
+        config_path = os.path.join(self.save_root, "config.json")
+        with open(config_path, "w", encoding="utf-8") as file_obj:
+            json.dump(config, file_obj, ensure_ascii=False, indent=2)
 
     @property
     def global_step(self):
