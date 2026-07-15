@@ -11,7 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
-CONSTRAINT_ADAPTER_VERSION = 5
+CONSTRAINT_ADAPTER_VERSION = 6
 INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
@@ -178,7 +178,7 @@ class MAPPOActor(nn.Module):
             self.freeze_constraint_backbone()
 
     def _initialize_guided_middle(self, args):
-        """Match the baseline actor initialization and add small main guidance."""
+        """Match baseline initialization; let normalized guidance learn from zero."""
         seed = getattr(args, "seed", None)
         if seed is not None:
             # Recreate the exact baseline MAPPO constraint actor initialization in
@@ -201,16 +201,11 @@ class MAPPOActor(nn.Module):
                 self.middle[2].load_state_dict(reference[2].state_dict())
                 self.middle[4].load_state_dict(reference[4].state_dict())
 
-        guidance_weight = self.middle[0].weight[:, self.baseline_input_dim:]
-        # Main features/action are useful hints, but must not dominate the aligned
-        # random policy at initialization.  Keep them nonzero so PPO can exploit
-        # guidance immediately, using the existing output-gain scale.
-        if seed is None:
-            nn.init.orthogonal_(guidance_weight, gain=self.actor_output_gain)
-        else:
-            with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(int(seed) + 3000017)
-                nn.init.orthogonal_(guidance_weight, gain=self.actor_output_gain)
+        # Exactly zero makes the initial target policy identical to the same-seed
+        # baseline.  These columns are still trainable and receive gradients on
+        # the first PPO update because their normalized inputs are nonzero.
+        with torch.no_grad():
+            self.middle[0].weight[:, self.baseline_input_dim:].zero_()
 
     def freeze_constraint_backbone(self):
         for param in self.base.parameters():
@@ -219,11 +214,15 @@ class MAPPOActor(nn.Module):
             for param in self.head.parameters():
                 param.requires_grad = False
 
-    def forward(self, obs, obs_new, agent_id):
+    def forward(self, obs, obs_new, agent_id, main_obs=None):
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
         x = torch.cat([obs, one_hot], dim=-1)
         if self.use_split:
-            features = self.base(x)
+            main_x = torch.cat([
+                obs if main_obs is None else main_obs,
+                one_hot,
+            ], dim=-1)
+            features = self.base(main_x)
             if self.use_middle:
                 mean, _ = self._constraint_outputs_from_features(x, features, obs_new)
             else:
@@ -237,22 +236,29 @@ class MAPPOActor(nn.Module):
 
     def _constraint_outputs_from_features(self, actor_input, features, obs_new):
         main_mean = self.head(features)
+        normalized_features = F.layer_norm(features, (self.hidden_dim,))
+        bounded_main_action = torch.tanh(main_mean)
         middle_input = torch.cat(
-            [actor_input, obs_new, features, main_mean], dim=-1)
+            [actor_input, obs_new, normalized_features, bounded_main_action], dim=-1)
         return self.middle(middle_input), main_mean
 
-    def constraint_outputs(self, obs, obs_new, agent_id):
+    def constraint_outputs(self, obs, obs_new, agent_id, main_obs=None):
         """Return the random-policy mean and the frozen main-policy guidance mean."""
         if not self.use_middle:
             raise RuntimeError("constraint_outputs is only available for constraint actors")
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
         actor_input = torch.cat([obs, one_hot], dim=-1)
-        features = self.base(actor_input)
+        main_input = torch.cat([
+            obs if main_obs is None else main_obs,
+            one_hot,
+        ], dim=-1)
+        features = self.base(main_input)
         return self._constraint_outputs_from_features(actor_input, features, obs_new)
 
-    def constraint_correction(self, obs, obs_new, agent_id):
+    def constraint_correction(self, obs, obs_new, agent_id, main_obs=None):
         """Return the action-space deviation from the main-policy guidance."""
-        constraint_mean, main_mean = self.constraint_outputs(obs, obs_new, agent_id)
+        constraint_mean, main_mean = self.constraint_outputs(
+            obs, obs_new, agent_id, main_obs=main_obs)
         return constraint_mean - main_mean
 
 
@@ -295,6 +301,8 @@ class MAPPO:
         self.device = args.device
         self.actor = MAPPOActor(args).to(self.device)
         self.critic = MAPPOCritic(args).to(self.device)
+        if self.actor.use_middle:
+            self._align_constraint_critic_with_baseline(args)
         self.minibatch_generator = None
         seed = getattr(args, "seed", None)
         if seed is not None:
@@ -318,8 +326,27 @@ class MAPPO:
             self.actor_optimizer = torch.optim.Adam(actor_params, lr=args.lr_a, eps=1e-5)
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=args.lr_c, eps=1e-5)
         self.obs_rms = RunningMeanStd((self.obs_dim,))
+        # Constraint policies need two coordinate systems: a target-task RMS for
+        # their baseline-aligned trainable path and the frozen main-policy RMS for
+        # base/head guidance.  Sharing one RMS made either path misaligned.
+        self.main_obs_rms = (
+            RunningMeanStd((self.obs_dim,)) if self.actor.use_middle else None)
         self.obs_new_rms = RunningMeanStd((self.obs_new_dim,)) if self.obs_new_dim > 0 else None
         self.value_rms = ValueNorm()
+
+    def _align_constraint_critic_with_baseline(self, args):
+        """Recreate the same-seed baseline actor RNG path, then copy its critic."""
+        seed = getattr(args, "seed", None)
+        if seed is None:
+            return
+        reference_args = copy.copy(args)
+        reference_args.algorithm = str(args.algorithm).replace(
+            "MAPPO_aaai", "MAPPO", 1)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed))
+            MAPPOActor(reference_args)
+            reference_critic = MAPPOCritic(reference_args)
+        self.critic.load_state_dict(reference_critic.state_dict())
 
     def state_dict(self):
         state = {
@@ -329,6 +356,9 @@ class MAPPO:
             "actor": copy.deepcopy(self.actor.state_dict()),
             "critic": copy.deepcopy(self.critic.state_dict()),
             "obs_rms": self.obs_rms.state_dict(),
+            "main_obs_rms": (
+                self.main_obs_rms.state_dict()
+                if self.main_obs_rms is not None else None),
             "obs_new_rms": self.obs_new_rms.state_dict() if self.obs_new_rms is not None else None,
             "value_rms": self.value_rms.state_dict(),
         }
@@ -354,6 +384,11 @@ class MAPPO:
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
         self.obs_rms.load_state_dict(state["obs_rms"])
+        if self.main_obs_rms is not None:
+            if state.get("main_obs_rms") is None:
+                raise ValueError(
+                    "MAPPO constraint checkpoint is missing frozen main_obs_rms.")
+            self.main_obs_rms.load_state_dict(state["main_obs_rms"])
         if self.obs_new_rms is not None and state.get("obs_new_rms") is not None:
             self.obs_new_rms.load_state_dict(state["obs_new_rms"])
         if state.get("value_rms") is not None:
@@ -415,14 +450,14 @@ class MAPPO:
             self.actor.log_std.zero_()
         if state.get("obs_rms") is None:
             raise ValueError("MAPPO_aaai base checkpoint is missing obs_rms.")
-        self.obs_rms.load_state_dict(state["obs_rms"])
-        self._warm_start_constraint_critic(state)
+        self.main_obs_rms.load_state_dict(state["obs_rms"])
+        self._validate_main_critic_state(state)
         self.backbone_diagnostics = self._backbone_diagnostics()
         print(
             "Loaded MAPPO_aaai backbone: head_singular_values={}, "
             "head_condition={:.6g}, source_log_std={}, "
             "constraint_log_std=[{:.6g}, {:.6g}] (mean={:.6g}), "
-            "guidance_weight_norm={:.6g}"
+            "guidance_weight_norm={:.6g}, critic_init=baseline_aligned"
             .format(
                 self.backbone_diagnostics["head_singular_values"],
                 self.backbone_diagnostics["head_condition"],
@@ -452,8 +487,8 @@ class MAPPO:
             "guidance_weight_norm": float(guidance_weight.norm().item()),
         }
 
-    def _warm_start_constraint_critic(self, state):
-        """Load a base critic while initially ignoring the appended constraint obs."""
+    def _validate_main_critic_state(self, state):
+        """Validate the source critic without overwriting the target-task critic."""
         source_state = state.get("critic")
         if not isinstance(source_state, dict):
             raise ValueError("MAPPO_aaai base checkpoint is missing a valid critic state dictionary.")
@@ -469,27 +504,19 @@ class MAPPO:
         for key, target in target_state.items():
             source = source_state[key]
             if target.shape == source.shape:
-                target.copy_(source)
                 continue
             if (key == first_weight_key and target.ndim == 2 and source.ndim == 2
                     and target.shape[0] == source.shape[0]
                     and target.shape[1] >= source.shape[1]):
-                target.zero_()
-                target[:, :source.shape[1]].copy_(source)
                 continue
             raise ValueError(
                 "MAPPO_aaai base checkpoint critic shape mismatch for {}: source={} target={}"
                 .format(key, tuple(source.shape), tuple(target.shape))
             )
-        self.critic.load_state_dict(target_state)
-        if state.get("value_rms") is not None:
-            self.value_rms.load_state_dict(state["value_rms"])
-
     def update_obs_rms(self, obs, obs_new):
-        # A frozen base must keep the normalization coordinate system learned by
-        # the main policy.  Only the newly introduced constraint observations adapt.
-        if not self.actor.use_middle:
-            self.obs_rms.update(obs.reshape(-1, self.obs_dim))
+        # obs_rms belongs to the trainable target path.  main_obs_rms is loaded
+        # once from the main checkpoint and intentionally remains frozen.
+        self.obs_rms.update(obs.reshape(-1, self.obs_dim))
         if self.obs_new_rms is not None:
             self.obs_new_rms.update(obs_new.reshape(-1, self.obs_new_dim))
 
@@ -508,16 +535,29 @@ class MAPPO:
             obs_new = np.zeros((self.N, 0), dtype=np.float32)
         return self._normalize_obs_np(obs, obs_new)
 
+    def normalize_main_obs(self, obs_n):
+        obs = np.asarray(obs_n, dtype=np.float32)
+        rms = self.main_obs_rms if self.main_obs_rms is not None else self.obs_rms
+        return rms.normalize(obs).astype(np.float32)
+
     def act(self, obs_n, obs_new_n, deterministic=False):
         obs, obs_new = self.normalize_obs(obs_n, obs_new_n)
-        return self.act_normalized(obs, obs_new, deterministic=deterministic)
+        main_obs = self.normalize_main_obs(obs_n)
+        return self.act_normalized(
+            obs, obs_new, deterministic=deterministic, main_obs=main_obs)
 
-    def act_normalized(self, obs, obs_new, deterministic=False, return_raw_action=False):
+    def act_normalized(
+            self, obs, obs_new, deterministic=False, return_raw_action=False,
+            main_obs=None):
         obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
         obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
+        main_obs_t = (
+            obs_t if main_obs is None else
+            torch.tensor(main_obs, dtype=torch.float, device=self.device))
         agent_id = torch.arange(self.N, dtype=torch.long, device=self.device)
         with torch.no_grad():
-            mean, log_std = self.actor(obs_t, obs_new_t, agent_id)
+            mean, log_std = self.actor(
+                obs_t, obs_new_t, agent_id, main_obs=main_obs_t)
             std = log_std.exp()
             dist = Normal(mean, std)
             if deterministic:
@@ -537,12 +577,17 @@ class MAPPO:
             return action_np, raw_action_np, result[1], result[2]
         return result
 
-    def evaluate_actions(self, obs, obs_new, actions, raw_actions=None):
+    def evaluate_actions(
+            self, obs, obs_new, actions, raw_actions=None, main_obs=None):
         batch_size = obs.shape[0]
         obs_flat = obs.reshape(batch_size * self.N, self.obs_dim)
         obs_new_flat = obs_new.reshape(batch_size * self.N, self.obs_new_dim)
+        main_obs_flat = (
+            obs_flat if main_obs is None else
+            main_obs.reshape(batch_size * self.N, self.obs_dim))
         agent_id = torch.arange(self.N, dtype=torch.long, device=self.device).repeat(batch_size)
-        mean, log_std = self.actor(obs_flat, obs_new_flat, agent_id)
+        mean, log_std = self.actor(
+            obs_flat, obs_new_flat, agent_id, main_obs=main_obs_flat)
         std = log_std.exp()
         dist = Normal(mean, std)
         action_flat = actions.reshape(batch_size * self.N, self.action_dim)
@@ -577,6 +622,7 @@ class MAPPO:
 
     def update(self, rollout):
         obs = rollout["obs"].astype(np.float32)
+        main_obs = rollout.get("main_obs", rollout["obs"]).astype(np.float32)
         obs_new = rollout["obs_new"].astype(np.float32)
         raw_obs = rollout["raw_obs"].astype(np.float32)
         raw_obs_new = rollout["raw_obs_new"].astype(np.float32)
@@ -598,6 +644,7 @@ class MAPPO:
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         obs_t = torch.tensor(obs, dtype=torch.float, device=self.device)
+        main_obs_t = torch.tensor(main_obs, dtype=torch.float, device=self.device)
         obs_new_t = torch.tensor(obs_new, dtype=torch.float, device=self.device)
         actions_t = torch.tensor(actions, dtype=torch.float, device=self.device)
         raw_actions_t = torch.tensor(raw_actions, dtype=torch.float, device=self.device)
@@ -631,7 +678,8 @@ class MAPPO:
         update_count = 0
 
         with torch.no_grad():
-            initial_logprob, _, _ = self.evaluate_actions(obs_t, obs_new_t, actions_t, raw_actions_t)
+            initial_logprob, _, _ = self.evaluate_actions(
+                obs_t, obs_new_t, actions_t, raw_actions_t, main_obs=main_obs_t)
             initial_ratio = torch.exp(initial_logprob - old_logprobs_t)
             metrics["initial_ratio_error"] = float(torch.max(torch.abs(initial_ratio - 1.0)).cpu().item())
             if metrics["initial_ratio_error"] > INITIAL_RATIO_TOLERANCE:
@@ -640,16 +688,20 @@ class MAPPO:
                     "tolerance={:.6g}"
                     .format(metrics["initial_ratio_error"], INITIAL_RATIO_TOLERANCE)
                 )
-            raw_mean, log_std = self.actor_distribution(obs_t, obs_new_t)
+            raw_mean, log_std = self.actor_distribution(
+                obs_t, obs_new_t, main_obs=main_obs_t)
             metrics["raw_mean_abs"] = float(raw_mean.abs().mean().cpu().item())
             metrics["raw_mean_max_abs"] = float(raw_mean.abs().max().cpu().item())
             metrics["log_std"] = float(log_std.mean().cpu().item())
             if self.actor.use_middle:
                 obs_flat = obs_t.reshape(batch_size * self.N, self.obs_dim)
                 obs_new_flat = obs_new_t.reshape(batch_size * self.N, self.obs_new_dim)
+                main_obs_flat = main_obs_t.reshape(
+                    batch_size * self.N, self.obs_dim)
                 agent_id = torch.arange(
                     self.N, dtype=torch.long, device=self.device).repeat(batch_size)
-                correction = self.actor.constraint_correction(obs_flat, obs_new_flat, agent_id)
+                correction = self.actor.constraint_correction(
+                    obs_flat, obs_new_flat, agent_id, main_obs=main_obs_flat)
                 correction_l2 = correction.norm(p=2, dim=-1)
                 metrics["correction_l2_mean"] = float(correction_l2.mean().cpu().item())
                 metrics["correction_l2_max"] = float(correction_l2.max().cpu().item())
@@ -663,7 +715,8 @@ class MAPPO:
             for start in range(0, batch_size, self.args.mini_batch_size):
                 mb_idx = indexes[start:start + self.args.mini_batch_size]
                 new_logprob, entropy, value = self.evaluate_actions(
-                    obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx], raw_actions_t[mb_idx])
+                    obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx],
+                    raw_actions_t[mb_idx], main_obs=main_obs_t[mb_idx])
                 policy_loss, log_ratio, ratio = self._ppo_surrogate_loss(
                     new_logprob,
                     old_logprobs_t[mb_idx],
@@ -739,12 +792,16 @@ class MAPPO:
     def evaluate_values(self, obs, obs_new):
         return self.critic(obs, obs_new)
 
-    def actor_distribution(self, obs, obs_new):
+    def actor_distribution(self, obs, obs_new, main_obs=None):
         batch_size = obs.shape[0]
         obs_flat = obs.reshape(batch_size * self.N, self.obs_dim)
         obs_new_flat = obs_new.reshape(batch_size * self.N, self.obs_new_dim)
+        main_obs_flat = (
+            obs_flat if main_obs is None else
+            main_obs.reshape(batch_size * self.N, self.obs_dim))
         agent_id = torch.arange(self.N, dtype=torch.long, device=self.device).repeat(batch_size)
-        return self.actor(obs_flat, obs_new_flat, agent_id)
+        return self.actor(
+            obs_flat, obs_new_flat, agent_id, main_obs=main_obs_flat)
 
     def update_value_rms(self, returns):
         old_mean = float(np.asarray(self.value_rms.mean))

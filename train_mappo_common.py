@@ -133,6 +133,7 @@ def rollout_worker(worker_id, args, conn):
             policy.load_state_dict(message["policy_state"])
             rollout = {
                 "obs": [],
+                "main_obs": [],
                 "obs_new": [],
                 "raw_obs": [],
                 "raw_obs_new": [],
@@ -150,8 +151,10 @@ def rollout_worker(worker_id, args, conn):
 
             for _ in range(worker_args.rollout_length):
                 normalized_obs, normalized_obs_new = policy.normalize_obs(obs_n, obs_new_n)
+                normalized_main_obs = policy.normalize_main_obs(obs_n)
                 action_n, raw_action_n, logprob, value = policy.act_normalized(
-                    normalized_obs, normalized_obs_new, deterministic=False, return_raw_action=True)
+                    normalized_obs, normalized_obs_new, deterministic=False,
+                    return_raw_action=True, main_obs=normalized_main_obs)
                 _, obs_next_n, obs_next_new_n, r_n, done_n, _ = env.step([a.copy() for a in action_n])
 
                 episode_steps += 1
@@ -159,6 +162,7 @@ def rollout_worker(worker_id, args, conn):
                 timeout = (episode_steps >= worker_args.episode_limit) and not env_done
                 done = env_done or timeout
                 rollout["obs"].append(normalized_obs)
+                rollout["main_obs"].append(normalized_main_obs)
                 rollout["obs_new"].append(normalized_obs_new)
                 rollout["raw_obs"].append(np.asarray(obs_n, dtype=np.float32))
                 rollout["raw_obs_new"].append(np.asarray(obs_new_n, dtype=np.float32))
@@ -235,7 +239,9 @@ class MAPPOTrainer:
         self.policy = MAPPO(self.args)
         if is_aaai_constraint_algorithm(self.args.algorithm):
             self.policy.load_aaai_backbone(self.args.load_path)
-            print("load MAPPO_aaai base/head and warm-start critic success")
+            print(
+                "load MAPPO_aaai base/head guidance; "
+                "keep baseline-aligned target critic success")
         elif self.args.load_old_model:
             self.policy.load_model(self.args.load_path)
             print("load trained MAPPO model success")
@@ -379,6 +385,9 @@ class MAPPOTrainer:
         returns = advantages + values
         batch = {
             "obs": np.concatenate([rollout["obs"] for rollout in rollouts], axis=0),
+            "main_obs": np.concatenate([
+                rollout.get("main_obs", rollout["obs"])
+                for rollout in rollouts], axis=0),
             "obs_new": np.concatenate([rollout["obs_new"] for rollout in rollouts], axis=0),
             "raw_obs": np.concatenate([rollout["raw_obs"] for rollout in rollouts], axis=0),
             "raw_obs_new": np.concatenate([rollout["raw_obs_new"] for rollout in rollouts], axis=0),

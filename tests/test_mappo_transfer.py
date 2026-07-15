@@ -1,3 +1,4 @@
+import copy
 import os
 import tempfile
 import unittest
@@ -158,8 +159,10 @@ class MAPPOTransferTest(unittest.TestCase):
         actor_input = torch.cat([obs, one_hot], dim=-1)
         base_features = actor.base(actor_input)
         main_mean = actor.head(base_features)
+        normalized_features = torch.nn.functional.layer_norm(
+            base_features, (actor.hidden_dim,))
         middle_input = torch.cat(
-            [actor_input, obs_new, base_features, main_mean], dim=-1)
+            [actor_input, obs_new, normalized_features, torch.tanh(main_mean)], dim=-1)
         expected_mean = actor.middle(middle_input)
         mean, _ = actor(obs, obs_new, agent_id)
 
@@ -197,46 +200,86 @@ class MAPPOTransferTest(unittest.TestCase):
             self.assertTrue(torch.equal(guided_layer.bias, baseline_layer.bias))
 
         guidance_weight = guided_layers[0].weight[:, baseline_input_dim:]
-        self.assertGreater(float(guidance_weight.norm().item()), 0.0)
-        guidance_singular_values = torch.linalg.svdvals(guidance_weight.detach())
-        self.assertTrue(torch.allclose(
-            guidance_singular_values,
-            torch.full_like(guidance_singular_values, guided.actor.actor_output_gain),
-            atol=1e-6,
-        ))
+        self.assertTrue(torch.equal(
+            guidance_weight, torch.zeros_like(guidance_weight)))
+        for name, value in baseline.critic.state_dict().items():
+            self.assertTrue(torch.equal(value, guided.critic.state_dict()[name]))
+        self.assertEqual(baseline.value_rms.state_dict(), guided.value_rms.state_dict())
 
         obs = torch.randn(5, guided.N, guided.obs_dim)
         obs_new = torch.randn(5, guided.N, guided.obs_new_dim)
         with torch.no_grad():
-            original_guidance = guidance_weight.clone()
-            guidance_weight.zero_()
             baseline_mean, _ = baseline.actor_distribution(obs, obs_new)
-            guided_without_guidance, _ = guided.actor_distribution(obs, obs_new)
-            guidance_weight.copy_(original_guidance)
             guided_with_guidance, _ = guided.actor_distribution(obs, obs_new)
-        self.assertTrue(torch.equal(guided_without_guidance, baseline_mean))
-        self.assertFalse(torch.equal(guided_with_guidance, baseline_mean))
+            baseline_actions = torch.tanh(baseline_mean).reshape(5, 2, 2)
+            baseline_logprob, _, baseline_value = baseline.evaluate_actions(
+                obs, obs_new, baseline_actions,
+                baseline_mean.reshape(5, 2, 2))
+            guided_logprob, _, guided_value = guided.evaluate_actions(
+                obs, obs_new, baseline_actions,
+                baseline_mean.reshape(5, 2, 2))
+        self.assertTrue(torch.equal(guided_with_guidance, baseline_mean))
+        self.assertTrue(torch.equal(guided_logprob, baseline_logprob))
+        self.assertTrue(torch.equal(guided_value, baseline_value))
 
-    def test_base_critic_is_preserved_when_constraint_input_is_appended(self):
+        guided.actor.zero_grad()
+        guided_mean, _ = guided.actor_distribution(obs, obs_new)
+        coefficients = torch.linspace(
+            -1.0, 1.0, guided_mean.numel()).reshape_as(guided_mean)
+        (guided_mean * coefficients).sum().backward()
+        guidance_gradient = guided.actor.middle[0].weight.grad[
+            :, baseline_input_dim:]
+        self.assertGreater(float(guidance_gradient.abs().sum().item()), 0.0)
+
+    def test_constraint_critic_and_target_rms_stay_baseline_aligned(self):
         with tempfile.TemporaryDirectory() as directory:
             base = self._make_base_checkpoint(directory)
-            constraint = MAPPO(make_args("MAPPO_aaai_cbf", 2))
+            seed = 97531
+            torch.manual_seed(seed)
+            baseline = MAPPO(make_args("MAPPO_cbf", 2, seed=seed))
+            torch.manual_seed(seed)
+            constraint = MAPPO(make_args("MAPPO_aaai_cbf", 2, seed=seed))
+            critic_before = copy.deepcopy(constraint.critic.state_dict())
             constraint.load_aaai_backbone(directory)
 
-            obs = torch.randn(5, 2, 3)
-            empty_obs_new = torch.empty(5, 2, 0)
-            constraint_obs = torch.randn(5, 2, 2)
-            with torch.no_grad():
-                base_value = base.critic(obs, empty_obs_new)
-                transferred_value = constraint.critic(obs, constraint_obs)
-
-            self.assertTrue(torch.allclose(base_value, transferred_value, atol=1e-6))
-            self.assertTrue(np.allclose(base.value_rms.mean, constraint.value_rms.mean))
-            self.assertTrue(np.allclose(base.obs_rms.mean, constraint.obs_rms.mean))
+            for name, value in baseline.critic.state_dict().items():
+                self.assertTrue(torch.equal(value, constraint.critic.state_dict()[name]))
+                self.assertTrue(torch.equal(value, critic_before[name]))
+            self.assertEqual(
+                baseline.value_rms.state_dict(), constraint.value_rms.state_dict())
+            self.assertTrue(np.array_equal(
+                constraint.obs_rms.mean, np.zeros_like(constraint.obs_rms.mean)))
+            self.assertTrue(np.allclose(
+                base.obs_rms.mean, constraint.main_obs_rms.mean))
+            self.assertFalse(np.allclose(
+                base.obs_rms.mean, constraint.obs_rms.mean))
             self.assertTrue(torch.equal(
                 constraint.actor.log_std.detach(), torch.zeros_like(constraint.actor.log_std)))
             self.assertTrue(torch.equal(
                 base.actor.log_std.detach(), torch.full_like(base.actor.log_std, 2.003)))
+
+            raw_obs = np.linspace(-1.0, 1.0, 30, dtype=np.float32).reshape(5, 2, 3)
+            raw_obs_new = np.linspace(-0.5, 0.5, 20, dtype=np.float32).reshape(5, 2, 2)
+            target_obs = torch.tensor(constraint.obs_rms.normalize(raw_obs), dtype=torch.float)
+            target_obs_new = torch.tensor(
+                constraint.obs_new_rms.normalize(raw_obs_new), dtype=torch.float)
+            frozen_main_obs = torch.tensor(
+                constraint.main_obs_rms.normalize(raw_obs), dtype=torch.float)
+            with torch.no_grad():
+                baseline_mean, _ = baseline.actor_distribution(
+                    target_obs, target_obs_new)
+                constraint_mean, _ = constraint.actor_distribution(
+                    target_obs, target_obs_new, main_obs=frozen_main_obs)
+                actions = torch.tanh(baseline_mean).reshape(5, 2, 2)
+                raw_actions = baseline_mean.reshape(5, 2, 2)
+                baseline_logprob, _, baseline_value = baseline.evaluate_actions(
+                    target_obs, target_obs_new, actions, raw_actions)
+                constraint_logprob, _, constraint_value = constraint.evaluate_actions(
+                    target_obs, target_obs_new, actions, raw_actions,
+                    main_obs=frozen_main_obs)
+            self.assertTrue(torch.equal(baseline_mean, constraint_mean))
+            self.assertTrue(torch.equal(baseline_logprob, constraint_logprob))
+            self.assertTrue(torch.equal(baseline_value, constraint_value))
 
     def test_guided_constraint_checkpoint_has_version_and_old_one_is_rejected(self):
         policy = MAPPO(make_args("MAPPO_aaai_angle", 2))
@@ -427,6 +470,7 @@ class MAPPOTransferTest(unittest.TestCase):
         log_std_before = policy.actor.log_std.detach().clone()
         critic_before = {name: value.detach().clone() for name, value in policy.critic.state_dict().items()}
         obs_rms_before = policy.obs_rms.state_dict()
+        main_obs_rms_before = policy.main_obs_rms.state_dict()
         obs_new_rms_count_before = policy.obs_new_rms.count
 
         rollout = {
@@ -469,9 +513,14 @@ class MAPPOTransferTest(unittest.TestCase):
             for name, value in policy.critic.state_dict().items()
         ))
         obs_rms_after = policy.obs_rms.state_dict()
-        self.assertTrue(np.array_equal(obs_rms_before["mean"], obs_rms_after["mean"]))
-        self.assertTrue(np.array_equal(obs_rms_before["var"], obs_rms_after["var"]))
-        self.assertEqual(obs_rms_before["count"], obs_rms_after["count"])
+        self.assertGreater(obs_rms_after["count"], obs_rms_before["count"])
+        self.assertFalse(np.array_equal(obs_rms_before["var"], obs_rms_after["var"]))
+        main_obs_rms_after = policy.main_obs_rms.state_dict()
+        self.assertTrue(np.array_equal(
+            main_obs_rms_before["mean"], main_obs_rms_after["mean"]))
+        self.assertTrue(np.array_equal(
+            main_obs_rms_before["var"], main_obs_rms_after["var"]))
+        self.assertEqual(main_obs_rms_before["count"], main_obs_rms_after["count"])
         self.assertGreater(policy.obs_new_rms.count, obs_new_rms_count_before)
 
 
