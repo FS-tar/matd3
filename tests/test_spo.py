@@ -13,6 +13,7 @@ from algorithms.mappo import MAPPO
 from algorithms.spo import SPO
 from train_on_policy_common import (
     checkpoint_filename_for_algorithm,
+    get_on_policy_config,
     make_policy,
     policy_class_for_algorithm,
     run_on_policy_curriculum,
@@ -172,18 +173,22 @@ class SPOIntegrationTest(unittest.TestCase):
             restored = SPO(make_args("SPO_aaai_cbf", obs_new_dim=2))
             restored.load_model(directory)
 
-    def test_curriculum_specs_match_existing_stage_semantics(self):
+    def test_curriculum_specs_use_requested_stage_order_and_steps(self):
+        self.assertEqual(
+            get_on_policy_config().parse_args([]).constraint_train_steps,
+            10_000_000,
+        )
         self.assertEqual(
             [item[1] for item in stage_specs("baseline", "SPO")],
-            ["SPO", "SPO_cbf", "SPO_angle", "SPO_speed"],
+            ["SPO", "SPO_angle", "SPO_speed", "SPO_cbf"],
         )
         self.assertEqual(
             [item[1] for item in stage_specs("ours", "SPO")],
             [
                 "SPO_aaai",
-                "SPO_aaai_cbf",
                 "SPO_aaai_angle",
                 "SPO_aaai_speed",
+                "SPO_aaai_cbf",
             ],
         )
 
@@ -262,9 +267,9 @@ class SPOIntegrationTest(unittest.TestCase):
             [call[0] for call in calls],
             [
                 "SPO_aaai",
-                "SPO_aaai_cbf",
                 "SPO_aaai_angle",
                 "SPO_aaai_speed",
+                "SPO_aaai_cbf",
             ],
         )
         base_checkpoint = calls[0][1]

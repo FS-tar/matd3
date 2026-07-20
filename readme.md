@@ -7,15 +7,15 @@ workers, trainer, and AAAI constraint-transfer pipeline. SPO only replaces the
 policy surrogate loss and uses `--spo_epsilon` (default `0.2`) plus the
 independent `spo.pth` checkpoint.
 
-Run a complete baseline curriculum (base, CBF, angle, speed):
+Run a complete baseline curriculum (base, angle, speed, CBF):
 
 ```bash
 python train_on_policy_main.py --algorithm MAPPO
 python train_on_policy_main.py --algorithm SPO
 ```
 
-Run a complete AAAI curriculum (base first, then three constraints loading that
-same base checkpoint):
+Run a complete AAAI curriculum (base first, then angle, speed, and CBF loading
+that same base checkpoint):
 
 ```bash
 python train_on_policy_aaai.py --algorithm MAPPO_aaai

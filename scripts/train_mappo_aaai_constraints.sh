@@ -18,14 +18,14 @@ set -euo pipefail
 #   TRAIN_BASE           true/false. If false, set AAAI_BASE_PATH or use latest checkpoint.
 #   AAAI_BASE_PATH       Existing AAAI model directory containing its checkpoint.
 #   LOG_ROOT             Directory for tee logs.
-#   CONSTRAINTS          Space-separated suffixes. Defaults to "cbf speed angle".
+#   CONSTRAINTS          Space-separated suffixes. Defaults to "angle speed cbf".
 
 cd "$(dirname "$0")/.."
 
 ACTOR_OUTPUT_GAIN="${ACTOR_OUTPUT_GAIN:-0.01}"
 ALGORITHM_FAMILY="${ALGORITHM_FAMILY:-MAPPO}"
 TRAIN_BASE="${TRAIN_BASE:-true}"
-CONSTRAINTS="${CONSTRAINTS:-cbf speed angle}"
+CONSTRAINTS="${CONSTRAINTS:-angle speed cbf}"
 FAMILY_LOWER="$(printf '%s' "$ALGORITHM_FAMILY" | tr '[:upper:]' '[:lower:]')"
 CHECKPOINT_FILENAME="${FAMILY_LOWER}.pth"
 LOG_ROOT="${LOG_ROOT:-logs/${FAMILY_LOWER}_aaai_constraints_$(date +%m%d_%H%M%S)}"

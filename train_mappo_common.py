@@ -670,16 +670,16 @@ def stage_specs(method, family="MAPPO"):
     if method == "baseline":
         return (
             ("base", family, 0),
-            ("cbf", family + "_cbf", 3),
             ("angle", family + "_angle", 0),
             ("speed", family + "_speed", 0),
+            ("cbf", family + "_cbf", 3),
         )
     if method == "ours":
         return (
             ("base", family + "_aaai", 0),
-            ("cbf", family + "_aaai_cbf", 3),
             ("angle", family + "_aaai_angle", 0),
             ("speed", family + "_aaai_speed", 0),
+            ("cbf", family + "_aaai_cbf", 3),
         )
     raise ValueError("Unknown curriculum method: {}".format(method))
 
