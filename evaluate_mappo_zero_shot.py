@@ -8,24 +8,29 @@ from datetime import datetime
 import numpy as np
 import torch
 
-from algorithms.mappo import MAPPO
+from algorithms.mappo import algorithm_family
 from envs.coverage.CoverageWorld import SPEED_CONSTRAINT_RATIO
 from envs.make_env import make_env
-from train_mappo_common import apply_algorithm_defaults, get_mappo_config
+from train_on_policy_common import (
+    apply_algorithm_defaults,
+    checkpoint_filename_for_algorithm,
+    get_on_policy_config,
+    make_policy,
+)
 
 
 ZERO_SHOT_CONSTRAINTS = ("main", "angle", "speed", "cbf")
 
 
 def get_zero_shot_config():
-    parser = get_mappo_config()
+    parser = get_on_policy_config()
     group = parser.add_argument_group("zero-shot evaluation")
     group.add_argument(
         "--constraints",
         nargs="+",
         choices=ZERO_SHOT_CONSTRAINTS,
         default=list(ZERO_SHOT_CONSTRAINTS),
-        help="Environments evaluated with the unchanged MAPPO_aaai main policy",
+        help="Environments evaluated with the unchanged MAPPO/SPO AAAI main policy",
     )
     group.add_argument(
         "--zero_shot_seed",
@@ -48,13 +53,25 @@ def get_zero_shot_config():
     return parser
 
 
+def zero_shot_family(args):
+    try:
+        return algorithm_family(args.algorithm)
+    except ValueError:
+        # Preserve the historical evaluator default inherited from configs.py.
+        return "MAPPO"
+
+
 def make_environment_args(base_args, constraint, argv=None):
     if constraint not in ZERO_SHOT_CONSTRAINTS:
         raise ValueError("Unsupported zero-shot constraint: {}".format(constraint))
 
     argv = [] if argv is None else argv
     args = copy.deepcopy(base_args)
-    args.algorithm = "MAPPO_aaai" if constraint == "main" else "MAPPO_aaai_{}".format(constraint)
+    family = zero_shot_family(base_args)
+    args.algorithm = (
+        family + "_aaai"
+        if constraint == "main"
+        else family + "_aaai_" + constraint)
     args.obstacle_num = int(base_args.cbf_obstacle_num) if constraint == "cbf" else 0
     apply_algorithm_defaults(args, argv)
     return args
@@ -62,7 +79,7 @@ def make_environment_args(base_args, constraint, argv=None):
 
 def make_main_policy_args(env_args, env):
     args = copy.deepcopy(env_args)
-    args.algorithm = "MAPPO_aaai"
+    args.algorithm = algorithm_family(env_args.algorithm) + "_aaai"
     args.N = args.agent_num
     args.obs_dim_n = [env.observation_space[i].shape[0] for i in range(args.N)]
     # The zero-shot main deliberately ignores every appended constraint observation.
@@ -160,10 +177,14 @@ def format_result(result):
     ).format(**result)
 
 
-def save_results(results, output_csv):
+def save_results(results, output_csv, family="MAPPO"):
     if not output_csv:
         timestamp = datetime.now().strftime("%m%d_%H%M%S")
-        output_csv = os.path.join("results", "zero_shot", "mappo_aaai_zero_shot_{}.csv".format(timestamp))
+        output_csv = os.path.join(
+            "results",
+            "zero_shot",
+            "{}_aaai_zero_shot_{}.csv".format(family.lower(), timestamp),
+        )
     output_csv = os.path.abspath(output_csv)
     os.makedirs(os.path.dirname(output_csv), exist_ok=True)
     with open(output_csv, "w", newline="", encoding="utf-8") as file:
@@ -175,12 +196,18 @@ def save_results(results, output_csv):
 
 def run_zero_shot(args, argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    checkpoint_file = os.path.join(args.load_path, "mappo.pth")
+    family = zero_shot_family(args)
+    main_algorithm = family + "_aaai"
+    checkpoint_filename = checkpoint_filename_for_algorithm(main_algorithm)
+    checkpoint_file = os.path.join(args.load_path, checkpoint_filename)
     if not os.path.isfile(checkpoint_file):
-        raise FileNotFoundError("Cannot find MAPPO_aaai main checkpoint: {}".format(checkpoint_file))
+        raise FileNotFoundError(
+            "Cannot find {} main checkpoint: {}".format(
+                main_algorithm, checkpoint_file))
 
     results = []
-    print("MAPPO_aaai zero-shot checkpoint: {}".format(os.path.abspath(args.load_path)))
+    print("{} zero-shot checkpoint: {}".format(
+        main_algorithm, os.path.abspath(args.load_path)))
     print("No middle network is created and no optimizer update is performed.")
 
     for constraint in args.constraints:
@@ -192,7 +219,7 @@ def run_zero_shot(args, argv=None):
         env = make_env(env_args)
         try:
             policy_args = make_main_policy_args(env_args, env)
-            policy = MAPPO(policy_args)
+            policy = make_policy(policy_args)
             if policy.actor.use_middle:
                 raise AssertionError("Zero-shot evaluator must not create a middle network")
             policy.load_model(args.load_path)
@@ -216,7 +243,7 @@ def run_zero_shot(args, argv=None):
         results.append(result)
         print(format_result(result))
 
-    output_csv = save_results(results, args.output_csv)
+    output_csv = save_results(results, args.output_csv, family=family)
     print("Zero-shot results saved to: {}".format(output_csv))
     return results, output_csv
 

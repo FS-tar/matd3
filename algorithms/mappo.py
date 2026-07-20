@@ -16,6 +16,14 @@ INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
 
+def algorithm_family(algorithm):
+    algorithm = str(algorithm)
+    for family in ("MAPPO", "SPO"):
+        if algorithm == family or algorithm.startswith(family + "_"):
+            return family
+    raise ValueError("Unsupported on-policy algorithm: {}".format(algorithm))
+
+
 def has_constraint_layer(algorithm):
     return str(algorithm).endswith(CONSTRAINT_SUFFIXES)
 
@@ -26,7 +34,8 @@ def trains_constraint_head(algorithm):
 
 def is_aaai_algorithm(algorithm):
     algorithm = str(algorithm)
-    return algorithm == "MAPPO_aaai" or algorithm.startswith("MAPPO_aaai_")
+    family = algorithm_family(algorithm)
+    return algorithm == family + "_aaai" or algorithm.startswith(family + "_aaai_")
 
 
 def explained_variance(y_pred, y_true):
@@ -292,6 +301,9 @@ class MAPPOCritic(nn.Module):
 
 
 class MAPPO:
+    algorithm_name = "MAPPO"
+    checkpoint_filename = "mappo.pth"
+
     def __init__(self, args):
         self.args = args
         self.N = args.N
@@ -334,14 +346,17 @@ class MAPPO:
         self.obs_new_rms = RunningMeanStd((self.obs_new_dim,)) if self.obs_new_dim > 0 else None
         self.value_rms = ValueNorm()
 
+    @property
+    def policy_epsilon(self):
+        return self.args.clip_coef
+
     def _align_constraint_critic_with_baseline(self, args):
         """Recreate the same-seed baseline actor RNG path, then copy its critic."""
         seed = getattr(args, "seed", None)
         if seed is None:
             return
         reference_args = copy.copy(args)
-        reference_args.algorithm = str(args.algorithm).replace(
-            "MAPPO_aaai", "MAPPO", 1)
+        reference_args.algorithm = str(args.algorithm).replace("_aaai", "", 1)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(seed))
             MAPPOActor(reference_args)
@@ -368,18 +383,22 @@ class MAPPO:
         version = state.get("policy_version")
         if version != POLICY_VERSION:
             raise ValueError(
-                "Unsupported MAPPO checkpoint policy version {}. Expected {}. "
-                "Checkpoints created before the single-tanh MAPPO fix must be retrained."
-                .format(version, POLICY_VERSION)
+                "Unsupported {} checkpoint policy version {}. Expected {}. "
+                "Checkpoints created before the single-tanh fix must be retrained."
+                .format(self.algorithm_name, version, POLICY_VERSION)
             )
         if self.actor.use_middle:
             adapter_version = state.get("constraint_adapter_version")
             if adapter_version != CONSTRAINT_ADAPTER_VERSION:
                 raise ValueError(
-                    "Unsupported MAPPO constraint adapter version {}. Expected {}. "
+                    "Unsupported {} constraint adapter version {}. Expected {}. "
                     "Checkpoints from another adapter architecture cannot be resumed as "
                     "main-action-guided constraint policies."
-                    .format(adapter_version, CONSTRAINT_ADAPTER_VERSION)
+                    .format(
+                        self.algorithm_name,
+                        adapter_version,
+                        CONSTRAINT_ADAPTER_VERSION,
+                    )
                 )
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
@@ -387,7 +406,8 @@ class MAPPO:
         if self.main_obs_rms is not None:
             if state.get("main_obs_rms") is None:
                 raise ValueError(
-                    "MAPPO constraint checkpoint is missing frozen main_obs_rms.")
+                    "{} constraint checkpoint is missing frozen main_obs_rms."
+                    .format(self.algorithm_name))
             self.main_obs_rms.load_state_dict(state["main_obs_rms"])
         if self.obs_new_rms is not None and state.get("obs_new_rms") is not None:
             self.obs_new_rms.load_state_dict(state["obs_new_rms"])
@@ -395,27 +415,43 @@ class MAPPO:
             self.value_rms.load_state_dict(state["value_rms"])
 
     def save_model(self, save_path):
-        torch.save(self.state_dict(), save_path + "/mappo.pth")
+        torch.save(self.state_dict(), save_path + "/" + self.checkpoint_filename)
 
     def load_model(self, load_path):
-        self.load_state_dict(torch.load(load_path + "/mappo.pth", map_location=self.device, weights_only=False))
+        self.load_state_dict(torch.load(
+            load_path + "/" + self.checkpoint_filename,
+            map_location=self.device,
+            weights_only=False,
+        ))
 
     def load_aaai_backbone(self, load_path):
-        state = torch.load(load_path + "/mappo.pth", map_location=self.device, weights_only=False)
+        state = torch.load(
+            load_path + "/" + self.checkpoint_filename,
+            map_location=self.device,
+            weights_only=False,
+        )
         version = state.get("policy_version")
         if version != POLICY_VERSION:
             raise ValueError(
-                "Unsupported MAPPO_aaai checkpoint policy version {}. Expected {}. "
-                "Retrain MAPPO_aaai before training constraint stages."
-                .format(version, POLICY_VERSION)
+                "Unsupported {}_aaai checkpoint policy version {}. Expected {}. "
+                "Retrain {}_aaai before training constraint stages."
+                .format(
+                    self.algorithm_name,
+                    version,
+                    POLICY_VERSION,
+                    self.algorithm_name,
+                )
             )
         actor_state = state.get("actor")
         if not isinstance(actor_state, dict):
-            raise ValueError("MAPPO_aaai base checkpoint is missing a valid actor state dictionary.")
+            raise ValueError(
+                "{}_aaai base checkpoint is missing a valid actor state dictionary."
+                .format(self.algorithm_name))
         if any(key.startswith("middle.") for key in actor_state):
             raise ValueError(
-                "Constraint training requires a base MAPPO_aaai checkpoint without a middle network; "
-                "a constraint-stage checkpoint was provided instead."
+                "Constraint training requires a base {}_aaai checkpoint without a middle "
+                "network; a constraint-stage checkpoint was provided instead."
+                .format(self.algorithm_name)
             )
         own_state = self.actor.state_dict()
         required_actor_keys = {
@@ -425,8 +461,8 @@ class MAPPO:
         missing_actor_keys = sorted(required_actor_keys - set(actor_state))
         if missing_actor_keys:
             raise ValueError(
-                "MAPPO_aaai base checkpoint is missing required actor keys: {}"
-                .format(", ".join(missing_actor_keys))
+                "{}_aaai base checkpoint is missing required actor keys: {}"
+                .format(self.algorithm_name, ", ".join(missing_actor_keys))
             )
         mismatched_actor_keys = sorted(
             key for key in required_actor_keys
@@ -438,7 +474,9 @@ class MAPPO:
                     key, tuple(actor_state[key].shape), tuple(own_state[key].shape))
                 for key in mismatched_actor_keys
             )
-            raise ValueError("MAPPO_aaai base checkpoint actor shape mismatch: " + details)
+            raise ValueError(
+                "{}_aaai base checkpoint actor shape mismatch: {}"
+                .format(self.algorithm_name, details))
         source_log_std = actor_state["log_std"].detach().float().cpu().clone()
         loadable_actor_state = {key: actor_state[key] for key in required_actor_keys}
         self.actor.load_state_dict(loadable_actor_state, strict=False)
@@ -449,16 +487,19 @@ class MAPPO:
         with torch.no_grad():
             self.actor.log_std.zero_()
         if state.get("obs_rms") is None:
-            raise ValueError("MAPPO_aaai base checkpoint is missing obs_rms.")
+            raise ValueError(
+                "{}_aaai base checkpoint is missing obs_rms."
+                .format(self.algorithm_name))
         self.main_obs_rms.load_state_dict(state["obs_rms"])
         self._validate_main_critic_state(state)
         self.backbone_diagnostics = self._backbone_diagnostics()
         print(
-            "Loaded MAPPO_aaai backbone: head_singular_values={}, "
+            "Loaded {}_aaai backbone: head_singular_values={}, "
             "head_condition={:.6g}, source_log_std={}, "
             "constraint_log_std=[{:.6g}, {:.6g}] (mean={:.6g}), "
             "guidance_weight_norm={:.6g}, critic_init=baseline_aligned"
             .format(
+                self.algorithm_name,
                 self.backbone_diagnostics["head_singular_values"],
                 self.backbone_diagnostics["head_condition"],
                 [float(value) for value in source_log_std.tolist()],
@@ -491,15 +532,21 @@ class MAPPO:
         """Validate the source critic without overwriting the target-task critic."""
         source_state = state.get("critic")
         if not isinstance(source_state, dict):
-            raise ValueError("MAPPO_aaai base checkpoint is missing a valid critic state dictionary.")
+            raise ValueError(
+                "{}_aaai base checkpoint is missing a valid critic state dictionary."
+                .format(self.algorithm_name))
         target_state = self.critic.state_dict()
         first_weight_key = "net.0.weight"
         missing_critic_keys = sorted(set(target_state) - set(source_state))
         unexpected_critic_keys = sorted(set(source_state) - set(target_state))
         if missing_critic_keys or unexpected_critic_keys:
             raise ValueError(
-                "MAPPO_aaai base checkpoint critic keys mismatch: missing={} unexpected={}"
-                .format(missing_critic_keys, unexpected_critic_keys)
+                "{}_aaai base checkpoint critic keys mismatch: missing={} unexpected={}"
+                .format(
+                    self.algorithm_name,
+                    missing_critic_keys,
+                    unexpected_critic_keys,
+                )
             )
         for key, target in target_state.items():
             source = source_state[key]
@@ -510,8 +557,13 @@ class MAPPO:
                     and target.shape[1] >= source.shape[1]):
                 continue
             raise ValueError(
-                "MAPPO_aaai base checkpoint critic shape mismatch for {}: source={} target={}"
-                .format(key, tuple(source.shape), tuple(target.shape))
+                "{}_aaai base checkpoint critic shape mismatch for {}: source={} target={}"
+                .format(
+                    self.algorithm_name,
+                    key,
+                    tuple(source.shape),
+                    tuple(target.shape),
+                )
             )
     def update_obs_rms(self, obs, obs_new):
         # obs_rms belongs to the trainable target path.  main_obs_rms is loaded
@@ -602,7 +654,7 @@ class MAPPO:
         return logprob, entropy, value
 
     @staticmethod
-    def _ppo_surrogate_loss(new_logprobs, old_logprobs, advantages, clip_coef):
+    def _policy_surrogate_loss(new_logprobs, old_logprobs, advantages, clip_coef):
         if new_logprobs.ndim != 2 or old_logprobs.shape != new_logprobs.shape:
             raise ValueError(
                 "Per-agent PPO log probabilities must both have shape [batch, agents]; "
@@ -620,6 +672,9 @@ class MAPPO:
         pg_loss_2 = -advantages * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
         return torch.max(pg_loss_1, pg_loss_2).mean(), log_ratio, ratio
 
+    # Backward-compatible public helper used by the existing MAPPO tests.
+    _ppo_surrogate_loss = _policy_surrogate_loss
+
     def update(self, rollout):
         obs = rollout["obs"].astype(np.float32)
         main_obs = rollout.get("main_obs", rollout["obs"]).astype(np.float32)
@@ -636,8 +691,12 @@ class MAPPO:
         expected_logprob_shape = (obs.shape[0], self.N)
         if old_logprobs.shape != expected_logprob_shape:
             raise ValueError(
-                "MAPPO rollout log probabilities must have shape {}; got {}"
-                .format(expected_logprob_shape, old_logprobs.shape)
+                "{} rollout log probabilities must have shape {}; got {}"
+                .format(
+                    self.algorithm_name,
+                    expected_logprob_shape,
+                    old_logprobs.shape,
+                )
             )
 
         self.update_value_rms(returns)
@@ -684,9 +743,13 @@ class MAPPO:
             metrics["initial_ratio_error"] = float(torch.max(torch.abs(initial_ratio - 1.0)).cpu().item())
             if metrics["initial_ratio_error"] > INITIAL_RATIO_TOLERANCE:
                 raise RuntimeError(
-                    "MAPPO rollout/update probability mismatch: max initial ratio error={:.6g}, "
+                    "{} rollout/update probability mismatch: max initial ratio error={:.6g}, "
                     "tolerance={:.6g}"
-                    .format(metrics["initial_ratio_error"], INITIAL_RATIO_TOLERANCE)
+                    .format(
+                        self.algorithm_name,
+                        metrics["initial_ratio_error"],
+                        INITIAL_RATIO_TOLERANCE,
+                    )
                 )
             raw_mean, log_std = self.actor_distribution(
                 obs_t, obs_new_t, main_obs=main_obs_t)
@@ -717,11 +780,11 @@ class MAPPO:
                 new_logprob, entropy, value = self.evaluate_actions(
                     obs_t[mb_idx], obs_new_t[mb_idx], actions_t[mb_idx],
                     raw_actions_t[mb_idx], main_obs=main_obs_t[mb_idx])
-                policy_loss, log_ratio, ratio = self._ppo_surrogate_loss(
+                policy_loss, log_ratio, ratio = self._policy_surrogate_loss(
                     new_logprob,
                     old_logprobs_t[mb_idx],
                     advantages_t[mb_idx],
-                    self.args.clip_coef,
+                    self.policy_epsilon,
                 )
                 value_pred_clipped = normalized_old_values_t[mb_idx] + torch.clamp(
                     value - normalized_old_values_t[mb_idx],
@@ -757,7 +820,9 @@ class MAPPO:
 
                 with torch.no_grad():
                     approx_kl = ((ratio - 1) - log_ratio).mean()
-                    clip_fraction = (torch.abs(ratio - 1.0) > self.args.clip_coef).float().mean()
+                    clip_fraction = (
+                        torch.abs(ratio - 1.0) > self.policy_epsilon
+                    ).float().mean()
                     ratio_mean = ratio.mean()
                     ratio_std = ratio.std(unbiased=False)
 

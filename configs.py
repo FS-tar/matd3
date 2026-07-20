@@ -153,6 +153,8 @@ def _get_algorithm_config(parser: argparse.ArgumentParser):
     group.add_argument("--ppo_epochs", type=int, default=5, help="PPO update epochs per rollout")
     group.add_argument("--mini_batch_size", type=int, default=2048, help="PPO mini-batch size")
     group.add_argument("--clip_coef", type=float, default=0.2, help="PPO clipping coefficient")
+    group.add_argument("--spo_epsilon", type=float, default=0.2,
+                       help="SPO probability-ratio trust-region coefficient")
     group.add_argument("--entropy_coef", type=float, default=0.01, help="Entropy loss coefficient")
     group.add_argument("--value_coef", type=float, default=0.5, help="Value loss coefficient")
     group.add_argument("--use_value_clip", type=str2bool, default=True, help="Whether to clip PPO value updates")

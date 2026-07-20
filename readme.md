@@ -1,5 +1,35 @@
 # MATD3_7_18
 
+## MAPPO / SPO shared training
+
+MAPPO and Simple Policy Optimization (SPO) share the actor, critic, rollout
+workers, trainer, and AAAI constraint-transfer pipeline. SPO only replaces the
+policy surrogate loss and uses `--spo_epsilon` (default `0.2`) plus the
+independent `spo.pth` checkpoint.
+
+Run a complete baseline curriculum (base, CBF, angle, speed):
+
+```bash
+python train_on_policy_main.py --algorithm MAPPO
+python train_on_policy_main.py --algorithm SPO
+```
+
+Run a complete AAAI curriculum (base first, then three constraints loading that
+same base checkpoint):
+
+```bash
+python train_on_policy_aaai.py --algorithm MAPPO_aaai
+python train_on_policy_aaai.py --algorithm SPO_aaai
+```
+
+Train or evaluate one SPO variant:
+
+```bash
+python train_on_policy.py --algorithm SPO
+python train_on_policy.py --algorithm SPO_aaai_speed --load_old_model true --load_path <checkpoint-dir>
+python evaluate_on_policy_zero_shot.py --algorithm SPO_aaai --load_path <checkpoint-dir>
+```
+
 ## 项目简介
 
 这是一个基于多智能体深度强化学习的覆盖控制实验项目。项目主要对自定义 `coverage` 环境中的多智能体展开训练与评估，支持以下算法：

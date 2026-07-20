@@ -12,13 +12,30 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from algorithms.mappo import MAPPO
+from algorithms.mappo import MAPPO, algorithm_family
+from algorithms.spo import SPO
 from configs import get_config, str2bool
 from envs.coverage.CoverageWorld import SPEED_CONSTRAINT_RATIO
 from envs.make_env import make_env
 
 
 _INTEROP_THREADS_CONFIGURED = False
+POLICY_CLASSES = {
+    "MAPPO": MAPPO,
+    "SPO": SPO,
+}
+
+
+def policy_class_for_algorithm(algorithm):
+    return POLICY_CLASSES[algorithm_family(algorithm)]
+
+
+def checkpoint_filename_for_algorithm(algorithm):
+    return policy_class_for_algorithm(algorithm).checkpoint_filename
+
+
+def make_policy(args):
+    return policy_class_for_algorithm(args.algorithm)(args)
 
 
 def set_torch_threads(num_threads):
@@ -61,7 +78,8 @@ def deterministic_worker_seed(base_seed, worker_id):
 
 def is_aaai_constraint_algorithm(algorithm):
     algorithm = str(algorithm)
-    return algorithm.startswith("MAPPO_aaai_") and algorithm.endswith((
+    family = algorithm_family(algorithm)
+    return algorithm.startswith(family + "_aaai_") and algorithm.endswith((
         "_cbf", "_speed", "_angle", "_speed_head", "_angle_head"))
 
 
@@ -115,7 +133,7 @@ def rollout_worker(worker_id, args, conn):
             action_seed = (worker_seed + 1000003) % (2 ** 31 - 1)
 
         env = make_env(worker_args)
-        policy = MAPPO(worker_args)
+        policy = make_policy(worker_args)
         if action_seed is not None:
             # Decouple action sampling from any random numbers consumed while
             # constructing the local policy replica.
@@ -129,7 +147,7 @@ def rollout_worker(worker_id, args, conn):
             if command == "close":
                 break
             if command != "rollout":
-                raise ValueError("Unknown MAPPO worker command: {}".format(command))
+                raise ValueError("Unknown on-policy worker command: {}".format(command))
 
             policy.load_state_dict(message["policy_state"])
             rollout = {
@@ -237,15 +255,16 @@ class MAPPOTrainer:
         print("device:", self.args.device)
         print("Algorithm:", self.args.algorithm)
 
-        self.policy = MAPPO(self.args)
+        self.policy = make_policy(self.args)
+        self.algorithm_family = algorithm_family(self.args.algorithm)
         if is_aaai_constraint_algorithm(self.args.algorithm):
             self.policy.load_aaai_backbone(self.args.load_path)
             print(
-                "load MAPPO_aaai base/head guidance; "
+                "load {}_aaai base/head guidance; ".format(self.algorithm_family) +
                 "keep baseline-aligned target critic success")
         elif self.args.load_old_model:
             self.policy.load_model(self.args.load_path)
-            print("load trained MAPPO model success")
+            print("load trained {} model success".format(self.algorithm_family))
 
         self.total_steps = 0
         self.total_episodes = 0
@@ -280,7 +299,9 @@ class MAPPOTrainer:
                 batch = self.prepare_batch(rollouts)
                 metrics = self.policy.update(batch)
                 if not all(np.isfinite(value) for value in metrics.values()):
-                    raise FloatingPointError("MAPPO update produced non-finite metrics: {}".format(metrics))
+                    raise FloatingPointError(
+                        "{} update produced non-finite metrics: {}".format(
+                            self.algorithm_family, metrics))
                 self.total_steps += int(sum(r["steps"] for r in rollouts))
                 self.total_episodes += int(sum(r["episodes"] for r in rollouts))
 
@@ -296,25 +317,33 @@ class MAPPOTrainer:
 
                 if self.writer is not None:
                     log_step = self.global_step
-                    self.writer.add_scalar("MAPPO/policy_loss", metrics["policy_loss"], log_step)
-                    self.writer.add_scalar("MAPPO/value_loss", metrics["value_loss"], log_step)
-                    self.writer.add_scalar("MAPPO/entropy", metrics["entropy"], log_step)
-                    self.writer.add_scalar("MAPPO/approx_kl", metrics["approx_kl"], log_step)
-                    self.writer.add_scalar("MAPPO/clip_fraction", metrics["clip_fraction"], log_step)
-                    self.writer.add_scalar("MAPPO/ratio_mean", metrics["ratio_mean"], log_step)
-                    self.writer.add_scalar("MAPPO/ratio_std", metrics["ratio_std"], log_step)
-                    self.writer.add_scalar("MAPPO/explained_variance", metrics["explained_variance"], log_step)
-                    self.writer.add_scalar("MAPPO/initial_ratio_error", metrics["initial_ratio_error"], log_step)
-                    self.writer.add_scalar("MAPPO/raw_mean_abs", metrics["raw_mean_abs"], log_step)
-                    self.writer.add_scalar("MAPPO/raw_mean_max_abs", metrics["raw_mean_max_abs"], log_step)
-                    self.writer.add_scalar("MAPPO/action_abs", metrics["action_abs"], log_step)
-                    self.writer.add_scalar("MAPPO/log_std", metrics["log_std"], log_step)
-                    self.writer.add_scalar("MAPPO/actor_grad_norm", metrics["actor_grad_norm"], log_step)
-                    self.writer.add_scalar("MAPPO/critic_grad_norm", metrics["critic_grad_norm"], log_step)
+                    namespace = self.algorithm_family
+                    self.writer.add_scalar(namespace + "/policy_loss", metrics["policy_loss"], log_step)
+                    self.writer.add_scalar(namespace + "/value_loss", metrics["value_loss"], log_step)
+                    self.writer.add_scalar(namespace + "/entropy", metrics["entropy"], log_step)
+                    self.writer.add_scalar(namespace + "/approx_kl", metrics["approx_kl"], log_step)
+                    ratio_fraction_tag = (
+                        "clip_fraction" if namespace == "MAPPO"
+                        else "ratio_outside_fraction")
                     self.writer.add_scalar(
-                        "MAPPO/correction_l2_mean", metrics["correction_l2_mean"], log_step)
+                        namespace + "/" + ratio_fraction_tag,
+                        metrics["clip_fraction"],
+                        log_step,
+                    )
+                    self.writer.add_scalar(namespace + "/ratio_mean", metrics["ratio_mean"], log_step)
+                    self.writer.add_scalar(namespace + "/ratio_std", metrics["ratio_std"], log_step)
+                    self.writer.add_scalar(namespace + "/explained_variance", metrics["explained_variance"], log_step)
+                    self.writer.add_scalar(namespace + "/initial_ratio_error", metrics["initial_ratio_error"], log_step)
+                    self.writer.add_scalar(namespace + "/raw_mean_abs", metrics["raw_mean_abs"], log_step)
+                    self.writer.add_scalar(namespace + "/raw_mean_max_abs", metrics["raw_mean_max_abs"], log_step)
+                    self.writer.add_scalar(namespace + "/action_abs", metrics["action_abs"], log_step)
+                    self.writer.add_scalar(namespace + "/log_std", metrics["log_std"], log_step)
+                    self.writer.add_scalar(namespace + "/actor_grad_norm", metrics["actor_grad_norm"], log_step)
+                    self.writer.add_scalar(namespace + "/critic_grad_norm", metrics["critic_grad_norm"], log_step)
                     self.writer.add_scalar(
-                        "MAPPO/correction_l2_max", metrics["correction_l2_max"], log_step)
+                        namespace + "/correction_l2_mean", metrics["correction_l2_mean"], log_step)
+                    self.writer.add_scalar(
+                        namespace + "/correction_l2_max", metrics["correction_l2_max"], log_step)
             save_final_checkpoint = True
         except KeyboardInterrupt:
             print("\nProgram interrupted by user (KeyboardInterrupt).")
@@ -356,7 +385,8 @@ class MAPPOTrainer:
         for conn in self.conns:
             message = conn.recv()
             if message.get("type") == "error":
-                raise RuntimeError("MAPPO worker {} failed:\n{}".format(
+                raise RuntimeError("{} worker {} failed:\n{}".format(
+                    self.algorithm_family,
                     message.get("worker_id"), message.get("traceback")))
             rollouts.append(message["rollout"])
         return rollouts
@@ -595,15 +625,20 @@ def apply_algorithm_defaults(args, argv):
             args.r_cover = 0.25
 
 
-def run_mappo_training_from_args(args, argv=None, require_constraint_checkpoint=False):
+def run_on_policy_training_from_args(
+        args, argv=None, require_constraint_checkpoint=False):
     argv = [] if argv is None else argv
     apply_algorithm_defaults(args, argv)
     if require_constraint_checkpoint and is_aaai_constraint_algorithm(args.algorithm):
         if not args.load_old_model or not args.load_path:
-            raise ValueError("{} requires --load_old_model true and --load_path <MAPPO_aaai model dir>".format(
-                args.algorithm))
-        if not os.path.exists(os.path.join(args.load_path, "mappo.pth")):
-            raise FileNotFoundError("Cannot find mappo.pth under {}".format(args.load_path))
+            raise ValueError(
+                "{} requires --load_old_model true and --load_path <{}_aaai model dir>"
+                .format(args.algorithm, algorithm_family(args.algorithm)))
+        checkpoint_filename = checkpoint_filename_for_algorithm(args.algorithm)
+        if not os.path.exists(os.path.join(args.load_path, checkpoint_filename)):
+            raise FileNotFoundError(
+                "Cannot find {} under {}".format(
+                    checkpoint_filename, args.load_path))
 
     if not isinstance(args.device, torch.device):
         args.device = torch.device(args.device)
@@ -611,6 +646,9 @@ def run_mappo_training_from_args(args, argv=None, require_constraint_checkpoint=
     configure_reproducibility(args)
     trainer = MAPPOTrainer(args)
     return trainer.run()
+
+
+run_mappo_training_from_args = run_on_policy_training_from_args
 
 
 def make_stage_args(base_args, algorithm, max_train_steps, obstacle_num, load_path=None):
@@ -626,20 +664,22 @@ def make_stage_args(base_args, algorithm, max_train_steps, obstacle_num, load_pa
     return args
 
 
-def stage_specs(method):
+def stage_specs(method, family="MAPPO"):
+    if family not in POLICY_CLASSES:
+        raise ValueError("Unknown on-policy algorithm family: {}".format(family))
     if method == "baseline":
         return (
-            ("base", "MAPPO", 0),
-            ("cbf", "MAPPO_cbf", 3),
-            ("angle", "MAPPO_angle", 0),
-            ("speed", "MAPPO_speed", 0),
+            ("base", family, 0),
+            ("cbf", family + "_cbf", 3),
+            ("angle", family + "_angle", 0),
+            ("speed", family + "_speed", 0),
         )
     if method == "ours":
         return (
-            ("base", "MAPPO_aaai", 0),
-            ("cbf", "MAPPO_aaai_cbf", 3),
-            ("angle", "MAPPO_aaai_angle", 0),
-            ("speed", "MAPPO_aaai_speed", 0),
+            ("base", family + "_aaai", 0),
+            ("cbf", family + "_aaai_cbf", 3),
+            ("angle", family + "_aaai_angle", 0),
+            ("speed", family + "_aaai_speed", 0),
         )
     raise ValueError("Unknown curriculum method: {}".format(method))
 
@@ -647,7 +687,8 @@ def stage_specs(method):
 def collect_stage_points(method, phase, result, stage_offset):
     summary_path = os.path.join(result["data_path"], "evaluation_summary.csv")
     if not os.path.exists(summary_path):
-        raise FileNotFoundError("Missing MAPPO evaluation summary: {}".format(summary_path))
+        raise FileNotFoundError(
+            "Missing on-policy evaluation summary: {}".format(summary_path))
     points = []
     with open(summary_path, newline="") as file_obj:
         for row in csv.DictReader(file_obj):
@@ -708,22 +749,27 @@ def write_curriculum_curve(method, output_root, stage_results, points):
     return output_root
 
 
-def run_mappo_curriculum(base_args, method, argv):
+def run_on_policy_curriculum(base_args, method, argv):
     if not has_cli_arg(argv, "--actor_output_gain"):
         base_args.actor_output_gain = 0.01
 
+    family = algorithm_family(base_args.algorithm)
     stage_results = []
     all_points = []
     stage_offset = 0
     aaai_base_path = None
     constraint_steps = int(base_args.constraint_train_steps)
     time_now = time.strftime('%m%d_%H%M%S')
-    run_name = "MAPPO_curriculum" if method == "baseline" else "MAPPO_aaai_curriculum"
+    run_name = (
+        family + "_curriculum"
+        if method == "baseline"
+        else family + "_aaai_curriculum")
     output_root = "./results/{}/{}_FS-tar_{}".format(base_args.env_name, run_name, time_now)
     os.makedirs(os.path.join(output_root, "stages"), exist_ok=True)
     os.makedirs(os.path.join(output_root, "runs", method), exist_ok=True)
 
-    for stage_index, (phase, algorithm, obstacle_num) in enumerate(stage_specs(method), start=1):
+    for stage_index, (phase, algorithm, obstacle_num) in enumerate(
+            stage_specs(method, family=family), start=1):
         max_steps = int(base_args.max_train_steps if phase == "base" else constraint_steps)
         load_path = None
         if method == "ours" and phase != "base":
@@ -736,15 +782,19 @@ def run_mappo_curriculum(base_args, method, argv):
         args.curriculum_step_offset = stage_offset
 
         print("\n===== {} {} ({}) =====".format(method, phase, algorithm))
-        result = run_mappo_training_from_args(
+        result = run_on_policy_training_from_args(
             args,
             argv=[],
             require_constraint_checkpoint=(method == "ours" and phase != "base"),
         )
         if method == "ours" and phase == "base":
             aaai_base_path = result["last_model_path"]
-            if not aaai_base_path or not os.path.exists(os.path.join(aaai_base_path, "mappo.pth")):
-                raise FileNotFoundError("Cannot find final MAPPO_aaai checkpoint for ours curriculum")
+            checkpoint_filename = checkpoint_filename_for_algorithm(algorithm)
+            if (not aaai_base_path or not os.path.exists(
+                    os.path.join(aaai_base_path, checkpoint_filename))):
+                raise FileNotFoundError(
+                    "Cannot find final {}_aaai checkpoint for ours curriculum"
+                    .format(family))
 
         stage_results.append({"phase": phase, "result": result})
         all_points.extend(collect_stage_points(
@@ -754,30 +804,69 @@ def run_mappo_curriculum(base_args, method, argv):
     return write_curriculum_curve(method, output_root, stage_results, all_points)
 
 
-def get_mappo_config():
+run_mappo_curriculum = run_on_policy_curriculum
+
+
+def get_on_policy_config():
     parser = get_config()
     parser.set_defaults(gamma=0.99)
-    group = parser.add_argument_group("MAPPO reproducibility")
+    group = parser.add_argument_group("on-policy reproducibility")
     group.add_argument("--seed", type=int, default=None,
-                       help="Optional seed for paired deterministic MAPPO runs")
+                       help="Optional seed for paired deterministic MAPPO/SPO runs")
     group.add_argument("--deterministic_torch", type=str2bool, default=False,
                        help="Use deterministic torch operations; requires --seed")
     return parser
 
 
-def run_mappo_training(default_algorithm, allowed_algorithms, require_constraint_checkpoint=False,
-                       curriculum_method=None):
-    parser = get_mappo_config()
+get_mappo_config = get_on_policy_config
+
+
+def run_on_policy_training(
+        default_algorithm,
+        allowed_algorithms,
+        require_constraint_checkpoint=False,
+        curriculum_method=None,
+        always_curriculum=False,
+):
+    parser = get_on_policy_config()
     args = parser.parse_args()
     argv = sys.argv[1:]
-    if curriculum_method is not None and not has_cli_arg(argv, "--algorithm"):
-        args.algorithm = default_algorithm
-        run_mappo_curriculum(args, curriculum_method, argv)
-        return
-
     if args.algorithm == "MATD3_aaai":
         args.algorithm = default_algorithm
+
+    if curriculum_method is not None and (
+            always_curriculum or not has_cli_arg(argv, "--algorithm")):
+        if not has_cli_arg(argv, "--algorithm"):
+            args.algorithm = default_algorithm
+        if args.algorithm not in allowed_algorithms:
+            raise ValueError(
+                "Unsupported curriculum root {}. Allowed: {}".format(
+                    args.algorithm, ", ".join(allowed_algorithms)))
+        run_on_policy_curriculum(args, curriculum_method, argv)
+        return
+
     if args.algorithm not in allowed_algorithms:
         raise ValueError("Unsupported algorithm {} for this entrypoint. Allowed: {}".format(
             args.algorithm, ", ".join(allowed_algorithms)))
-    run_mappo_training_from_args(args, argv=argv, require_constraint_checkpoint=require_constraint_checkpoint)
+    run_on_policy_training_from_args(
+        args,
+        argv=argv,
+        require_constraint_checkpoint=require_constraint_checkpoint,
+    )
+
+
+def run_mappo_training(
+        default_algorithm,
+        allowed_algorithms,
+        require_constraint_checkpoint=False,
+        curriculum_method=None,
+):
+    return run_on_policy_training(
+        default_algorithm=default_algorithm,
+        allowed_algorithms=allowed_algorithms,
+        require_constraint_checkpoint=require_constraint_checkpoint,
+        curriculum_method=curriculum_method,
+    )
+
+
+OnPolicyTrainer = MAPPOTrainer
