@@ -114,19 +114,39 @@ class SPOIntegrationTest(unittest.TestCase):
 
     def test_mappo_and_spo_share_identical_initial_networks(self):
         seed = 2026
-        torch.manual_seed(seed)
-        mappo = MAPPO(make_args("MAPPO_aaai", seed=seed))
-        torch.manual_seed(seed)
-        spo = SPO(make_args("SPO_aaai", seed=seed))
+        for suffix, obs_new_dim in (("_aaai", 0), ("_aaai_cbf", 2)):
+            with self.subTest(suffix=suffix):
+                torch.manual_seed(seed)
+                mappo = MAPPO(make_args("MAPPO" + suffix, obs_new_dim, seed=seed))
+                torch.manual_seed(seed)
+                spo = SPO(make_args("SPO" + suffix, obs_new_dim, seed=seed))
 
-        for mappo_value, spo_value in zip(
-                mappo.actor.state_dict().values(),
-                spo.actor.state_dict().values()):
-            self.assertTrue(torch.equal(mappo_value, spo_value))
-        for mappo_value, spo_value in zip(
-                mappo.critic.state_dict().values(),
-                spo.critic.state_dict().values()):
-            self.assertTrue(torch.equal(mappo_value, spo_value))
+                for mappo_value, spo_value in zip(
+                        mappo.actor.state_dict().values(),
+                        spo.actor.state_dict().values()):
+                    self.assertTrue(torch.equal(mappo_value, spo_value))
+                for mappo_value, spo_value in zip(
+                        mappo.critic.state_dict().values(),
+                        spo.critic.state_dict().values()):
+                    self.assertTrue(torch.equal(mappo_value, spo_value))
+
+                if suffix.endswith("cbf"):
+                    obs = torch.randn(3, mappo.N, mappo.obs_dim)
+                    obs_new = torch.randn(3, mappo.N, mappo.obs_new_dim)
+                    with torch.no_grad():
+                        mappo_correction = mappo.actor.constraint_correction(
+                            obs.reshape(-1, mappo.obs_dim),
+                            obs_new.reshape(-1, mappo.obs_new_dim),
+                            torch.arange(mappo.N).repeat(obs.shape[0]),
+                        )
+                        spo_correction = spo.actor.constraint_correction(
+                            obs.reshape(-1, spo.obs_dim),
+                            obs_new.reshape(-1, spo.obs_new_dim),
+                            torch.arange(spo.N).repeat(obs.shape[0]),
+                        )
+                    self.assertTrue(torch.equal(
+                        mappo_correction, torch.zeros_like(mappo_correction)))
+                    self.assertTrue(torch.equal(mappo_correction, spo_correction))
 
     def test_spo_checkpoint_and_finite_update(self):
         policy = make_policy(make_args("SPO_aaai_cbf", obs_new_dim=2))
