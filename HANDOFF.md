@@ -3,7 +3,7 @@
 > 最后更新：2026-07-21  
 > 仓库：`https://github.com/FS-tar/matd3.git`  
 > 工作分支：`codex/spo-algorithm`  
-> 远程最新代码提交：`52ba203 Restore residual constraint policy expansion`
+> 关键功能代码提交：`52ba203 Restore residual constraint policy expansion`
 
 ## 1. 当前目标
 
@@ -183,10 +183,10 @@ bash scripts/train_on_policy_aaai_constraints.sh
 git fetch origin
 git switch codex/spo-algorithm
 git merge --ff-only origin/codex/spo-algorithm
-git log -1 --oneline
+git log -5 --oneline
 ```
 
-期望最新提交：
+期望提交历史中至少包含：
 
 ```text
 52ba203 Restore residual constraint policy expansion
