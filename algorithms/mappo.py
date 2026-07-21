@@ -11,7 +11,7 @@ LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
-CONSTRAINT_ADAPTER_VERSION = 7
+CONSTRAINT_ADAPTER_VERSION = 6
 INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
 
@@ -142,10 +142,10 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
-                # The constraint adapter receives all target-task observations plus
-                # frozen main-policy features and actions.  It predicts an additive
-                # action-space correction, while the main policy remains an explicit
-                # residual bypass.
+                # The randomly initialized adapter is the constraint policy.  Give
+                # it every input available to the baseline actor, then append main
+                # features and the main action as optional transfer guidance.  The
+                # final action has no additive main-policy bypass.
                 self.middle = nn.Sequential(
                     nn.Linear(
                         self.obs_dim + self.N + self.obs_new_dim
@@ -176,19 +176,45 @@ class MAPPOActor(nn.Module):
         if self.use_split:
             orthogonal_init(self.head, gain=self.actor_output_gain)
             if self.use_middle:
-                self._initialize_residual_middle()
+                # Reuse actor_output_gain to control the random constraint policy's
+                # output scale without adding another hyperparameter.
+                orthogonal_init(self.middle[-1], gain=self.actor_output_gain)
+                self._initialize_guided_middle(args)
         else:
             actor_layers = [module for module in self.actor.modules() if isinstance(module, nn.Linear)]
             orthogonal_init(actor_layers[-1], gain=self.actor_output_gain)
         if self.use_middle:
             self.freeze_constraint_backbone()
 
-    def _initialize_residual_middle(self):
-        """Start from the frozen main policy and learn only its constraint correction."""
-        output_layer = self.middle[-1]
+    def _initialize_guided_middle(self, args):
+        """Match baseline initialization; let normalized guidance learn from zero."""
+        seed = getattr(args, "seed", None)
+        if seed is not None:
+            # Recreate the exact baseline MAPPO constraint actor initialization in
+            # an isolated RNG scope.  Extra guidance columns are handled below, so
+            # they cannot perturb the baseline-aligned subnetwork.
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed))
+                reference = mlp(
+                    self.baseline_input_dim,
+                    self.hidden_dim,
+                    self.action_dim,
+                    output_gain=self.actor_output_gain,
+                )
+                reference.apply(orthogonal_init)
+                orthogonal_init(reference[-1], gain=self.actor_output_gain)
+            with torch.no_grad():
+                self.middle[0].weight[:, :self.baseline_input_dim].copy_(
+                    reference[0].weight)
+                self.middle[0].bias.copy_(reference[0].bias)
+                self.middle[2].load_state_dict(reference[2].state_dict())
+                self.middle[4].load_state_dict(reference[4].state_dict())
+
+        # Exactly zero makes the initial target policy identical to the same-seed
+        # baseline.  These columns are still trainable and receive gradients on
+        # the first PPO update because their normalized inputs are nonzero.
         with torch.no_grad():
-            output_layer.weight.zero_()
-            output_layer.bias.zero_()
+            self.middle[0].weight[:, self.baseline_input_dim:].zero_()
 
     def freeze_constraint_backbone(self):
         for param in self.base.parameters():
@@ -223,11 +249,10 @@ class MAPPOActor(nn.Module):
         bounded_main_action = torch.tanh(main_mean)
         middle_input = torch.cat(
             [actor_input, obs_new, normalized_features, bounded_main_action], dim=-1)
-        correction = self.middle(middle_input)
-        return main_mean + correction, main_mean
+        return self.middle(middle_input), main_mean
 
     def constraint_outputs(self, obs, obs_new, agent_id, main_obs=None):
-        """Return the residual constraint-policy mean and frozen main-policy mean."""
+        """Return the random-policy mean and the frozen main-policy guidance mean."""
         if not self.use_middle:
             raise RuntimeError("constraint_outputs is only available for constraint actors")
         one_hot = F.one_hot(agent_id, num_classes=self.N).float()
@@ -368,7 +393,7 @@ class MAPPO:
                 raise ValueError(
                     "Unsupported {} constraint adapter version {}. Expected {}. "
                     "Checkpoints from another adapter architecture cannot be resumed as "
-                    "residual constraint policies."
+                    "main-action-guided constraint policies."
                     .format(
                         self.algorithm_name,
                         adapter_version,
@@ -472,8 +497,7 @@ class MAPPO:
             "Loaded {}_aaai backbone: head_singular_values={}, "
             "head_condition={:.6g}, source_log_std={}, "
             "constraint_log_std=[{:.6g}, {:.6g}] (mean={:.6g}), "
-            "guidance_weight_norm={:.6g}, residual_output_norm={:.6g}, "
-            "critic_init=baseline_aligned"
+            "guidance_weight_norm={:.6g}, critic_init=baseline_aligned"
             .format(
                 self.algorithm_name,
                 self.backbone_diagnostics["head_singular_values"],
@@ -483,7 +507,6 @@ class MAPPO:
                 self.backbone_diagnostics["log_std_max"],
                 self.backbone_diagnostics["log_std_mean"],
                 self.backbone_diagnostics["guidance_weight_norm"],
-                self.backbone_diagnostics["residual_output_norm"],
             )
         )
 
@@ -496,7 +519,6 @@ class MAPPO:
             log_std = self.actor.log_std.detach().float().cpu()
             guidance_weight = self.actor.middle[0].weight[
                 :, self.actor.baseline_input_dim:].detach().float().cpu()
-            residual_output = self.actor.middle[-1].weight.detach().float().cpu()
         return {
             "head_singular_values": [float(value) for value in singular_values.tolist()],
             "head_condition": condition,
@@ -504,7 +526,6 @@ class MAPPO:
             "log_std_max": float(log_std.max().item()),
             "log_std_mean": float(log_std.mean().item()),
             "guidance_weight_norm": float(guidance_weight.norm().item()),
-            "residual_output_norm": float(residual_output.norm().item()),
         }
 
     def _validate_main_critic_state(self, state):

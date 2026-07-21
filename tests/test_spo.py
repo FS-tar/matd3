@@ -144,8 +144,6 @@ class SPOIntegrationTest(unittest.TestCase):
                             obs_new.reshape(-1, spo.obs_new_dim),
                             torch.arange(spo.N).repeat(obs.shape[0]),
                         )
-                    self.assertTrue(torch.equal(
-                        mappo_correction, torch.zeros_like(mappo_correction)))
                     self.assertTrue(torch.equal(mappo_correction, spo_correction))
 
     def test_spo_checkpoint_and_finite_update(self):

@@ -3,7 +3,7 @@
 > 最后更新：2026-07-21  
 > 仓库：`https://github.com/FS-tar/matd3.git`  
 > 工作分支：`codex/spo-algorithm`  
-> 关键功能代码提交：`52ba203 Restore residual constraint policy expansion`
+> 当前实现基准：`f83a491 Persist MAPPO experiment configuration defaults` 的 direct-middle，叠加共享 SPO 管线与后续课程配置
 
 ## 1. 当前目标
 
@@ -23,7 +23,7 @@ MAPPO 与 SPO 的核心差异只在策略代理损失：
 
 ## 2. 当前 ours 约束网络结构（非常重要）
 
-当前已经恢复为 **四输入 action-space residual**，不是 direct-middle：
+当前已经恢复为 `f83a491` 的 **四输入 direct-middle**，不是 additive residual：
 
 ```text
 actor_input       = 原始观测 obs + agent one-hot ID
@@ -31,30 +31,29 @@ constraint_input  = 约束观测 obs_new
 main_features     = LayerNorm(无约束主网络特征)
 main_action       = tanh(无约束主网络动作均值)
 
-correction = middle(
+final_mean = middle(
     actor_input,
     constraint_input,
     main_features,
     main_action
 )
 
-final_mean = frozen_main_mean + correction
 final_action = tanh(从 final_mean 对应分布采样的 raw action)
 ```
 
 初始化语义：
 
-- `middle` 最后一层权重和偏置初始化为 0；
-- 主特征、主动作对应的输入连接不置零；
-- 初始 `correction == 0`；
-- 因而约束训练刚开始时 `final_mean == frozen_main_mean`；
-- PPO 第一次更新先使 middle 输出层产生非零参数，随后四组输入共同参与约束修正学习。
+- `middle` 输出层按 `actor_output_gain` 正交初始化，不置零；
+- 提供显式 seed 时，middle 的 baseline 输入子网络与同 seed baseline 约束 Actor 对齐；
+- 主特征、主动作对应的 guidance 输入连接初始化为 0；
+- 因而初始约束策略与同 seed baseline 约束策略一致，而不是与 frozen main 一致；
+- guidance 列仍可训练，并从第一次 PPO 更新开始获得梯度。
 
 普通 `MAPPO_aaai_angle/speed/cbf` 和 `SPO_aaai_angle/speed/cbf` 会冻结主网络 `base + head`，只训练独立的 `middle` 和约束阶段的 `log_std`。`*_head` 消融变体例外，会按设计训练 head。
 
 主要实现位置：
 
-- `algorithms/mappo.py`：共享 Actor、Critic、训练更新、residual middle；
+- `algorithms/mappo.py`：共享 Actor、Critic、训练更新、四输入 direct-middle；
 - `algorithms/spo.py`：继承 MAPPO，只覆盖 SPO 策略损失；
 - `train_mappo_common.py`：共享 Trainer、课程训练和策略工厂；
 - `train_on_policy.py`：MAPPO/SPO 所有单阶段算法通用入口；
@@ -67,7 +66,7 @@ final_action = tanh(从 final_mean 对应分布采样的 raw action)
 ```text
 bffeb54 Add shared SPO and MAPPO training pipeline
 5f762d0 Reorder constraint curriculum and extend training
-52ba203 Restore residual constraint policy expansion
+52ba203 Restore residual constraint policy expansion（该 v7 residual 行为后来已恢复为 f83a491 的 v6 direct-middle）
 ```
 
 `52ba203` 已经推送到 GitHub 的 `codex/spo-algorithm`，且没有修改其他分支。
@@ -80,7 +79,7 @@ Ran 25 tests
 OK
 ```
 
-测试覆盖 MAPPO/SPO 损失、策略工厂、四输入 residual、零修正初始化、更新后非零修正、主干冻结、检查点版本、课程顺序和共享 main 路径。
+测试覆盖 MAPPO/SPO 损失、策略工厂、四输入 direct-middle、同 seed baseline 初始化对齐、guidance 梯度、主干冻结、检查点版本、课程顺序和共享 main 路径。
 
 ## 4. 课程训练约定
 
@@ -113,11 +112,12 @@ python train_on_policy_aaai.py --algorithm SPO_aaai
 
 ## 5. 检查点兼容性
 
-约束适配器版本现在是 `CONSTRAINT_ADAPTER_VERSION = 7`。
+约束适配器版本现在是 `CONSTRAINT_ADAPTER_VERSION = 6`。
 
 - 旧的无约束 `MAPPO_aaai` / `SPO_aaai` main 检查点可以继续使用，因为无约束 main 没有 middle；
-- 旧 baseline 检查点和结果不受 residual 修改影响；
-- 旧 direct-middle ours 约束检查点不能续训，必须重新训练约束模块；
+- 旧 baseline 检查点和结果不受 direct-middle 恢复影响；
+- v6 direct-middle ours 约束检查点与当前结构一致；
+- v7 additive-residual ours 约束检查点不能续训；
 - 加载路径必须是 **直接包含** `mappo.pth` 或 `spo.pth` 的 `steps_xxx` 目录，不能只填上一级 `model` 目录。
 
 术语注意：
@@ -165,7 +165,7 @@ CONSTRAINTS="cbf" \
 bash scripts/train_on_policy_aaai_constraints.sh
 ```
 
-这条命令不会训练 base、angle、speed 或 baseline，只会加载旧 `MAPPO_aaai` main，创建 v7 residual CBF middle 并训练 10M。
+这条命令不会训练 base、angle、speed 或 baseline，只会加载旧 `MAPPO_aaai` main，创建 v6 direct-middle CBF 模块并训练 10M。
 
 等价的单阶段入口是 `train_on_policy.py --algorithm MAPPO_aaai_cbf ...`，但优先使用上述脚本，因为脚本已经统一了 obstacle、训练步数和常用超参数。
 
@@ -256,8 +256,8 @@ tensorboard --logdir_spec \
 
 1. 先读本文件，再检查 `git status --short --branch` 和最新提交。
 2. 不要修改其他分支；默认只在 `codex/spo-algorithm` 工作。
-3. 不要把四输入结构误解为 direct-middle；当前正确公式是 `main_mean + correction`。
-4. 不要把“middle 输出层置零”和“主特征/主动作输入连接置零”混为一谈。当前只置零 middle 最后一层。
+3. 当前是四输入 direct-middle；正确公式是 `final_mean = middle(...)`，没有 `main_mean + correction` 旁路。
+4. 提供 seed 时，当前初始化对齐 baseline 约束 Actor，并只将 main 特征/主动作的 guidance 输入列置零；middle 输出层不置零。
 5. 用户现阶段不需要重跑 baseline；需要重跑的是旧 ours 约束模块。
 6. 三种 ours 约束必须分别保存参数，并始终从同一个无约束 AAAI main 加载，不能 angle → speed → cbf 串联继承。
 7. 修改代码后至少运行 `tests.test_mappo_transfer`、`tests.test_spo`，最好运行完整 `tests/`。
