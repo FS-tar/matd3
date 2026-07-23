@@ -1,3 +1,4 @@
+import copy
 import csv
 import os
 import tempfile
@@ -9,7 +10,7 @@ import numpy as np
 import torch
 from torch.distributions import Normal
 
-from algorithms.mappo import MAPPO
+from algorithms.mappo import CONSTRAINT_ADAPTER_VERSION, MAPPO
 from algorithms.spo import SPO
 from train_on_policy_common import (
     checkpoint_filename_for_algorithm,
@@ -145,6 +146,20 @@ class SPOIntegrationTest(unittest.TestCase):
                             torch.arange(spo.N).repeat(obs.shape[0]),
                         )
                     self.assertTrue(torch.equal(mappo_correction, spo_correction))
+                    self.assertTrue(torch.equal(
+                        mappo_correction, torch.zeros_like(mappo_correction)))
+                    mappo_mean, mappo_main_mean = mappo.actor.constraint_outputs(
+                        obs.reshape(-1, mappo.obs_dim),
+                        obs_new.reshape(-1, mappo.obs_new_dim),
+                        torch.arange(mappo.N).repeat(obs.shape[0]),
+                    )
+                    spo_mean, spo_main_mean = spo.actor.constraint_outputs(
+                        obs.reshape(-1, spo.obs_dim),
+                        obs_new.reshape(-1, spo.obs_new_dim),
+                        torch.arange(spo.N).repeat(obs.shape[0]),
+                    )
+                    self.assertTrue(torch.equal(mappo_mean, mappo_main_mean))
+                    self.assertTrue(torch.equal(spo_mean, spo_main_mean))
 
     def test_spo_checkpoint_and_finite_update(self):
         policy = make_policy(make_args("SPO_aaai_cbf", obs_new_dim=2))
@@ -184,12 +199,31 @@ class SPOIntegrationTest(unittest.TestCase):
         metrics = policy.update(rollout)
         self.assertTrue(all(np.isfinite(value) for value in metrics.values()))
         self.assertLessEqual(metrics["initial_ratio_error"], 1e-3)
+        self.assertEqual(metrics["residual_output_norm"], 0.0)
+        self.assertEqual(metrics["correction_l2_mean"], 0.0)
+        with torch.no_grad():
+            correction_after = policy.actor.constraint_correction(
+                obs.reshape(-1, policy.obs_dim),
+                obs_new.reshape(-1, policy.obs_new_dim),
+                torch.arange(policy.N).repeat(batch_size),
+            )
+        self.assertGreater(float(correction_after.abs().sum().item()), 0.0)
 
         with tempfile.TemporaryDirectory() as directory:
             policy.save_model(directory)
             self.assertTrue(os.path.isfile(os.path.join(directory, "spo.pth")))
             restored = SPO(make_args("SPO_aaai_cbf", obs_new_dim=2))
             restored.load_model(directory)
+
+        state = policy.state_dict()
+        self.assertEqual(CONSTRAINT_ADAPTER_VERSION, 7)
+        self.assertEqual(state["constraint_adapter_version"], CONSTRAINT_ADAPTER_VERSION)
+        round_trip = SPO(make_args("SPO_aaai_cbf", obs_new_dim=2))
+        round_trip.load_state_dict(state)
+        legacy_v6_state = copy.deepcopy(state)
+        legacy_v6_state["constraint_adapter_version"] = 6
+        with self.assertRaisesRegex(ValueError, "another adapter architecture"):
+            round_trip.load_state_dict(legacy_v6_state)
 
     def test_curriculum_specs_use_requested_stage_order_and_steps(self):
         self.assertEqual(
