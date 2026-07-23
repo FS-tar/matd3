@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from algorithms.mappo import algorithm_family
-from envs.coverage.CoverageWorld import SPEED_CONSTRAINT_RATIO
+from envs.coverage.CoverageWorld import speed_limit
 from envs.make_env import make_env
 from train_on_policy_common import (
     apply_algorithm_defaults,
@@ -112,7 +112,8 @@ def _agent_collision(world):
 
 def _speed_violation(world):
     return any(
-        agent.alive and agent.state.p_vel[0] > SPEED_CONSTRAINT_RATIO * agent.max_speed
+        agent.alive and agent.state.p_vel[0] > speed_limit(
+            agent, getattr(world, "arglist", None))
         for agent in world.agents
     )
 

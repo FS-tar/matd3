@@ -6,7 +6,11 @@ import operator
 import numpy as np
 
 from envs.coverage.utils import Vector2D, normalize_angle, safe_cost, sort_obstacles
-from envs.coverage.CoverageWorld import CoverageWorld
+from envs.coverage.CoverageWorld import (
+    CoverageWorld,
+    is_constraint_algorithm,
+    speed_limit,
+)
 from envs.coverage.core import Agent, Landmark, Obstacle
 from envs.coverage.scenario import BaseScenario
 
@@ -23,14 +27,6 @@ pos_obs = np.array([
     [[0.05, -0.60, 0.044], [-0.62, -0.38, 0.057], [0.80, 0.36, 0.072], [-0.75, 0.11, 0.065], [-0.17, 0.47, 0.073], [0.39, 0.74, 0.074]],
     [[-0.18, -0.64, 0.066], [0.77, 0.73, 0.068], [-0.03, 0.72, 0.067], [0.39, -0.61, 0.078], [-0.70, 0.21, 0.063], [0.67, 0.09, 0.064]]
 ])
-
-
-SPEED_CONSTRAINT_RATIO = 0.3
-
-
-def is_constraint_algorithm(algorithm, constraint):
-    algorithm = str(algorithm)
-    return algorithm.endswith("_{}".format(constraint)) or algorithm.endswith("_{}_head".format(constraint))
 
 
 class Scenario(BaseScenario):
@@ -196,10 +192,10 @@ class Scenario(BaseScenario):
         # 超速惩罚
         if is_constraint_algorithm(self.algorithm, "speed"):
             for ag in world.agents:
-                speed_limit = SPEED_CONSTRAINT_RATIO * ag.max_speed
+                limit = speed_limit(ag, world.arglist)
                 linear_speed = ag.state.p_vel[0]
-                if linear_speed > speed_limit:
-                    violation = (linear_speed - speed_limit) / max(ag.max_speed - speed_limit, 1e-6)
+                if linear_speed > limit:
+                    violation = (linear_speed - limit) / max(ag.max_speed - limit, 1e-6)
                     rew += self.rew_out_speed * violation
         return rew
 
@@ -244,9 +240,9 @@ class Scenario(BaseScenario):
                                info_agents + info_pois), np.concatenate(info_new) if info_new else np.array(info_new)]
             
         elif is_constraint_algorithm(self.algorithm, "speed"):
-            speed_limit = SPEED_CONSTRAINT_RATIO * agent.max_speed
+            limit = speed_limit(agent, world.arglist)
             linear_speed = agent.state.p_vel[0]
-            info_new = [linear_speed / speed_limit, (speed_limit - linear_speed) / speed_limit]
+            info_new = [linear_speed / limit, (limit - linear_speed) / limit]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
         elif is_constraint_algorithm(self.algorithm, "angle"):

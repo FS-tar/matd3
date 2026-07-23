@@ -86,6 +86,12 @@ def _get_env_config(parser: argparse.ArgumentParser):
     # **********************************************************************
     group.add_argument("--max_speed", type=float, default=0.5, help="maximum linear speed")
     group.add_argument("--min_speed", type=float, default=0.1, help="minimum linear speed")
+    group.add_argument(
+        "--speed_limit_ratio", type=float, default=0.3,
+        help="speed-constraint limit as a fraction of max_speed")
+    group.add_argument(
+        "--speed_constraint_mode", choices=("soft", "hard"), default="soft",
+        help="soft: reward-only speed penalty; hard: restrict the speed actuator range")
     # ********************** 智能体角速度 ***********************************
     group.add_argument("--max_angle_speed", type=float, default=0.5 * math.pi, help="maximum angular speed:0.5")
     # **********************************************************************

@@ -6,12 +6,34 @@ from envs.coverage.utils import angle_diff, Vector2D, arcsin_deg, normalize_angl
 from envs.coverage.core import World
 
 
+# Kept as the backward-compatible default for callers that do not carry an
+# argparse namespace (for example, lightweight metric tests).
 SPEED_CONSTRAINT_RATIO = 0.3
 
 
 def is_constraint_algorithm(algorithm, constraint):
     algorithm = str(algorithm)
     return algorithm.endswith("_{}".format(constraint)) or algorithm.endswith("_{}_head".format(constraint))
+
+
+def speed_constraint_ratio(arglist=None):
+    """Return one validated speed-limit ratio for reward, observation and dynamics."""
+    ratio = float(getattr(arglist, "speed_limit_ratio", SPEED_CONSTRAINT_RATIO))
+    if not 0.0 < ratio <= 1.0:
+        raise ValueError("speed_limit_ratio must be in (0, 1], got {}".format(ratio))
+    return ratio
+
+
+def speed_limit(agent, arglist=None):
+    return speed_constraint_ratio(arglist) * agent.max_speed
+
+
+def uses_hard_speed_limit(arglist):
+    return (
+        arglist is not None
+        and getattr(arglist, "speed_constraint_mode", "soft") == "hard"
+        and is_constraint_algorithm(getattr(arglist, "algorithm", ""), "speed")
+    )
 
 
 class CoverageWorld(World):
@@ -87,8 +109,8 @@ class CoverageWorld(World):
                     break
                 if not ag.alive:
                     continue
-                speed_limit = SPEED_CONSTRAINT_RATIO * ag.max_speed
-                if ag.state.p_vel[0] > speed_limit:
+                limit = speed_limit(ag, self.arglist)
+                if ag.state.p_vel[0] > limit:
                     self.out_speed = True
 
     def apply_action_force(self, p_force):
