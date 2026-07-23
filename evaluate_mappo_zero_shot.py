@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from algorithms.mappo import algorithm_family
-from envs.coverage.CoverageWorld import speed_limit
+from envs.coverage.CoverageWorld import angular_speed_limit, speed_limit
 from envs.make_env import make_env
 from train_on_policy_common import (
     apply_algorithm_defaults,
@@ -110,12 +110,25 @@ def _agent_collision(world):
     return False
 
 
-def _speed_violation(world):
+def _linear_speed_violation(world):
     return any(
         agent.alive and agent.state.p_vel[0] > speed_limit(
             agent, getattr(world, "arglist", None))
         for agent in world.agents
     )
+
+
+def _angular_speed_violation(world):
+    return any(
+        agent.alive and abs(agent.state.p_vel[1]) > angular_speed_limit(
+            agent, getattr(world, "arglist", None))
+        for agent in world.agents
+    )
+
+
+def _speed_violation(world):
+    """Return whether either joint speed-constraint component is violated."""
+    return _linear_speed_violation(world) or _angular_speed_violation(world)
 
 
 def evaluate_zero_shot(policy, env, evaluate_nums, episode_limit):
@@ -130,6 +143,8 @@ def evaluate_zero_shot(policy, env, evaluate_nums, episode_limit):
         agent_collision_steps = 0
         out_of_range_steps = 0
         speed_violation_steps = 0
+        linear_speed_violation_steps = 0
+        angular_speed_violation_steps = 0
 
         for step in range(episode_limit):
             action_n, _, _ = policy.act(obs_n, empty_constraint_obs, deterministic=True)
@@ -143,7 +158,11 @@ def evaluate_zero_shot(policy, env, evaluate_nums, episode_limit):
             obstacle_collision_steps += int(obstacle_collision)
             agent_collision_steps += int(agent_collision)
             out_of_range_steps += int(env.world.outRange)
-            speed_violation_steps += int(_speed_violation(env.world))
+            linear_speed_violation = _linear_speed_violation(env.world)
+            angular_speed_violation = _angular_speed_violation(env.world)
+            speed_violation_steps += int(linear_speed_violation or angular_speed_violation)
+            linear_speed_violation_steps += int(linear_speed_violation)
+            angular_speed_violation_steps += int(angular_speed_violation)
 
             if all(done_n) or step == episode_limit - 1:
                 steps = step + 1
@@ -156,6 +175,8 @@ def evaluate_zero_shot(policy, env, evaluate_nums, episode_limit):
                     "agent_collision_rate": agent_collision_steps / steps,
                     "out_of_range_rate": out_of_range_steps / steps,
                     "speed_violation_rate": speed_violation_steps / steps,
+                    "linear_speed_violation_rate": linear_speed_violation_steps / steps,
+                    "angular_speed_violation_rate": angular_speed_violation_steps / steps,
                     "done_steps": steps if completed else episode_limit,
                     "completed": float(completed),
                 })
@@ -174,7 +195,8 @@ def format_result(result):
         "{constraint:>5} | Episodes {episodes:4d} | Rew {reward:8.2f} | Cov {coverage:.3f} | "
         "Done {done_steps:6.1f} | Complete {completed:.3f} | Col {collision_rate:.4f} | "
         "ObsCol {obstacle_collision_rate:.4f} | AgentCol {agent_collision_rate:.4f} | "
-        "SpeedV {speed_violation_rate:.4f} | Out {out_of_range_rate:.4f}"
+        "SpeedV {speed_violation_rate:.4f} | LinearV {linear_speed_violation_rate:.4f} | "
+        "AngularV {angular_speed_violation_rate:.4f} | Out {out_of_range_rate:.4f}"
     ).format(**result)
 
 

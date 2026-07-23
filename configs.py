@@ -90,8 +90,8 @@ def _get_env_config(parser: argparse.ArgumentParser):
         "--speed_limit_ratio", type=float, default=0.3,
         help="speed-constraint limit as a fraction of max_speed")
     group.add_argument(
-        "--speed_constraint_mode", choices=("soft", "hard"), default="soft",
-        help="soft: reward-only speed penalty; hard: restrict the speed actuator range")
+        "--angular_speed_limit_ratio", type=float, default=0.3,
+        help="speed-constraint angular-rate limit as a fraction of max_angle_speed")
     # ********************** 智能体角速度 ***********************************
     group.add_argument("--max_angle_speed", type=float, default=0.5 * math.pi, help="maximum angular speed:0.5")
     # **********************************************************************
@@ -123,7 +123,7 @@ def _get_reward_config(parser: argparse.ArgumentParser):
     group.add_argument("--rew_out", type=int, default=-100, help="出界惩罚")
     # group.add_argument("--kl_rew", type=int, default=0.1, help="KL奖励系数")
     # group.add_argument("--max_kl", type=int, default=2, help="限制的最大KL")
-    group.add_argument("--rew_out_speed", type=int, default=-20, help="超速惩罚")
+    group.add_argument("--rew_out_speed", type=int, default=-10, help="每项速度违规惩罚")
 
 
 def _get_algorithm_config(parser: argparse.ArgumentParser):

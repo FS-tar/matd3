@@ -192,7 +192,7 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertFalse(torch.allclose(updated_mean, main_mean))
 
     def test_zero_initialized_residual_output_layer_receives_gradient(self):
-        policy = MAPPO(make_args("MAPPO_aaai_speed", 2, seed=13579))
+        policy = MAPPO(make_args("MAPPO_aaai_speed", 4, seed=13579))
         obs = torch.randn(5, policy.N, policy.obs_dim)
         obs_new = torch.randn(5, policy.N, policy.obs_new_dim)
 
@@ -256,6 +256,29 @@ class MAPPOTransferTest(unittest.TestCase):
             self.assertTrue(torch.equal(base_mean, constraint_mean))
             self.assertTrue(torch.equal(correction, torch.zeros_like(correction)))
 
+    def test_four_dim_speed_adapter_loads_a_main_checkpoint_with_zero_residual(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = self._make_base_checkpoint(directory)
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 4, seed=97531))
+            constraint.load_aaai_backbone(directory)
+
+            obs = torch.randn(3, constraint.N, constraint.obs_dim)
+            obs_new = torch.randn(3, constraint.N, constraint.obs_new_dim)
+            with torch.no_grad():
+                base_mean, _ = base.actor_distribution(
+                    obs, torch.empty(3, constraint.N, 0))
+                constraint_mean, _ = constraint.actor_distribution(
+                    obs, obs_new, main_obs=obs)
+                correction = constraint.actor.constraint_correction(
+                    obs.reshape(-1, constraint.obs_dim),
+                    obs_new.reshape(-1, constraint.obs_new_dim),
+                    torch.arange(constraint.N).repeat(obs.shape[0]),
+                    main_obs=obs.reshape(-1, constraint.obs_dim),
+                )
+
+            self.assertTrue(torch.equal(base_mean, constraint_mean))
+            self.assertTrue(torch.equal(correction, torch.zeros_like(correction)))
+
     def test_residual_constraint_checkpoint_has_v7_and_rejects_v6(self):
         policy = MAPPO(make_args("MAPPO_aaai_angle", 2))
         state = policy.state_dict()
@@ -281,7 +304,7 @@ class MAPPOTransferTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             baseline = MAPPO(make_args("MAPPO", 0))
             torch.save(baseline.state_dict(), os.path.join(directory, "mappo.pth"))
-            constraint = MAPPO(make_args("MAPPO_aaai_speed", 2))
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 4))
             with self.assertRaisesRegex(ValueError, "missing required actor keys"):
                 constraint.load_aaai_backbone(directory)
 
@@ -290,7 +313,7 @@ class MAPPOTransferTest(unittest.TestCase):
             state = base.state_dict()
             state["actor"].pop("head.bias")
             torch.save(state, os.path.join(directory, "mappo.pth"))
-            constraint = MAPPO(make_args("MAPPO_aaai_speed", 2))
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 4))
             with self.assertRaisesRegex(ValueError, "head.bias"):
                 constraint.load_aaai_backbone(directory)
 
@@ -299,14 +322,14 @@ class MAPPOTransferTest(unittest.TestCase):
             state = base.state_dict()
             state["obs_rms"] = None
             torch.save(state, os.path.join(directory, "mappo.pth"))
-            constraint = MAPPO(make_args("MAPPO_aaai_speed", 2))
+            constraint = MAPPO(make_args("MAPPO_aaai_speed", 4))
             with self.assertRaisesRegex(ValueError, "missing obs_rms"):
                 constraint.load_aaai_backbone(directory)
 
     def test_rollout_logprob_matches_first_ppo_evaluation(self):
-        policy = MAPPO(make_args("MAPPO_aaai_speed", 2))
+        policy = MAPPO(make_args("MAPPO_aaai_speed", 4))
         obs = torch.randn(1, 2, 3)
-        obs_new = torch.randn(1, 2, 2)
+        obs_new = torch.randn(1, 2, 4)
 
         with torch.no_grad():
             mean, log_std = policy.actor_distribution(obs, obs_new)
@@ -326,7 +349,7 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertTrue(torch.allclose(rollout_logprob, evaluated_logprob, atol=1e-6))
 
     def test_probability_shapes_match_for_baseline_and_constraint(self):
-        for algorithm, obs_new_dim in (("MAPPO", 0), ("MAPPO_aaai_speed", 2)):
+        for algorithm, obs_new_dim in (("MAPPO", 0), ("MAPPO_aaai_speed", 4)):
             with self.subTest(algorithm=algorithm):
                 policy = MAPPO(make_args(algorithm, obs_new_dim))
                 batch_size = 3
@@ -370,6 +393,7 @@ class MAPPOTransferTest(unittest.TestCase):
             alive=True,
             size=0.10,
             max_speed=1.0,
+            max_angle_speed=1.0,
             state=SimpleNamespace(
                 p_pos=np.array([0.0, 0.0]),
                 p_vel=np.array([0.31, 0.0]),
@@ -379,6 +403,7 @@ class MAPPOTransferTest(unittest.TestCase):
             alive=True,
             size=0.05,
             max_speed=1.0,
+            max_angle_speed=1.0,
             state=SimpleNamespace(
                 p_pos=np.array([0.14, 0.0]),
                 p_vel=np.array([0.0, 0.0]),
@@ -391,13 +416,23 @@ class MAPPOTransferTest(unittest.TestCase):
         world = SimpleNamespace(agents=[first, second], obstacles=[obstacle])
 
         self.assertTrue(mappo_common._speed_violation(world))
+        self.assertTrue(mappo_common._linear_speed_violation(world))
+        self.assertFalse(mappo_common._angular_speed_violation(world))
         self.assertTrue(mappo_common._agent_collision(world))
         self.assertTrue(mappo_common._obstacle_collision(world))
 
         first.state.p_vel[0] = 0.30
+        first.state.p_vel[1] = 0.31
+        self.assertTrue(mappo_common._speed_violation(world))
+        self.assertFalse(mappo_common._linear_speed_violation(world))
+        self.assertTrue(mappo_common._angular_speed_violation(world))
+
+        first.state.p_vel[1] = 0.30
         second.state.p_pos[0] = 1.0
         obstacle.state.p_pos[0] = 2.0
         self.assertFalse(mappo_common._speed_violation(world))
+        self.assertFalse(mappo_common._linear_speed_violation(world))
+        self.assertFalse(mappo_common._angular_speed_violation(world))
         self.assertFalse(mappo_common._agent_collision(world))
         self.assertFalse(mappo_common._obstacle_collision(world))
 

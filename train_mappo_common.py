@@ -15,7 +15,7 @@ from torch.utils.tensorboard import SummaryWriter
 from algorithms.mappo import MAPPO, algorithm_family
 from algorithms.spo import SPO
 from configs import get_config, str2bool
-from envs.coverage.CoverageWorld import speed_limit
+from envs.coverage.CoverageWorld import angular_speed_limit, speed_limit
 from envs.make_env import make_env
 
 
@@ -108,12 +108,25 @@ def _agent_collision(world):
     return False
 
 
-def _speed_violation(world):
+def _linear_speed_violation(world):
     return any(
         agent.alive and agent.state.p_vel[0] > speed_limit(
             agent, getattr(world, "arglist", None))
         for agent in world.agents
     )
+
+
+def _angular_speed_violation(world):
+    return any(
+        agent.alive and abs(agent.state.p_vel[1]) > angular_speed_limit(
+            agent, getattr(world, "arglist", None))
+        for agent in world.agents
+    )
+
+
+def _speed_violation(world):
+    """Return whether either constrained motion-rate component is violated."""
+    return _linear_speed_violation(world) or _angular_speed_violation(world)
 
 
 def rollout_worker(worker_id, args, conn):
@@ -270,7 +283,8 @@ class MAPPOTrainer:
         self.total_steps = 0
         self.total_episodes = 0
         self.rewards, self.coverage, self.collision, self.done_steps, self.outRange = [], [], [], [], []
-        self.speed_violation, self.obstacle_collision, self.agent_collision = [], [], []
+        self.speed_violation, self.linear_speed_violation, self.angular_speed_violation = [], [], []
+        self.obstacle_collision, self.agent_collision = [], []
         self.evaluation_records = []
         self.save_root, self.model_path, self.data_path, self.run_path = None, None, None, None
         self.last_model_path = None
@@ -437,11 +451,13 @@ class MAPPOTrainer:
     def evaluate_policy(self):
         eval_rewards, eval_coverage = [], []
         eval_collision, eval_out_range, eval_done_steps = [], [], []
-        eval_speed_violation, eval_obstacle_collision, eval_agent_collision = [], [], []
+        eval_speed_violation, eval_linear_speed_violation, eval_angular_speed_violation = [], [], []
+        eval_obstacle_collision, eval_agent_collision = [], []
         for _ in range(self.args.evaluate_nums):
             obs_n, obs_new_n = self.env_evaluate.reset()
             rew, col, out = 0, 0, 0
-            speed_violation, obstacle_collision, agent_collision = 0, 0, 0
+            speed_violation, linear_speed_violation, angular_speed_violation = 0, 0, 0
+            obstacle_collision, agent_collision = 0, 0
             for step in range(self.args.episode_limit):
                 action_n, _, _ = self.policy.act(obs_n, obs_new_n, deterministic=True)
                 _, obs_next_n, obs_next_new_n, r_n, done_n, _ = self.env_evaluate.step([a.copy() for a in action_n])
@@ -452,7 +468,11 @@ class MAPPOTrainer:
                     col += 1
                 if self.env_evaluate.world.outRange:
                     out += 1
-                speed_violation += int(_speed_violation(self.env_evaluate.world))
+                linear_violation = _linear_speed_violation(self.env_evaluate.world)
+                angular_violation = _angular_speed_violation(self.env_evaluate.world)
+                speed_violation += int(linear_violation or angular_violation)
+                linear_speed_violation += int(linear_violation)
+                angular_speed_violation += int(angular_violation)
                 obstacle_collision += int(_obstacle_collision(self.env_evaluate.world))
                 agent_collision += int(_agent_collision(self.env_evaluate.world))
                 if all(done_n) or (step == self.args.episode_limit - 1):
@@ -461,6 +481,8 @@ class MAPPOTrainer:
                     eval_collision.append(col / (step + 1))
                     eval_out_range.append(out / (step + 1))
                     eval_speed_violation.append(speed_violation / (step + 1))
+                    eval_linear_speed_violation.append(linear_speed_violation / (step + 1))
+                    eval_angular_speed_violation.append(angular_speed_violation / (step + 1))
                     eval_obstacle_collision.append(obstacle_collision / (step + 1))
                     eval_agent_collision.append(agent_collision / (step + 1))
                     eval_done_steps.append((step + 1) if self.env_evaluate.world.coverage_rate == 1.0
@@ -473,6 +495,8 @@ class MAPPOTrainer:
         self.outRange.extend(eval_out_range)
         self.done_steps.extend(eval_done_steps)
         self.speed_violation.extend(eval_speed_violation)
+        self.linear_speed_violation.extend(eval_linear_speed_violation)
+        self.angular_speed_violation.extend(eval_angular_speed_violation)
         self.obstacle_collision.extend(eval_obstacle_collision)
         self.agent_collision.extend(eval_agent_collision)
         summary = {
@@ -483,18 +507,22 @@ class MAPPOTrainer:
             "out_range": float(np.mean(eval_out_range)),
             "done_steps": float(np.mean(eval_done_steps)),
             "speed_violation": float(np.mean(eval_speed_violation)),
+            "linear_speed_violation": float(np.mean(eval_linear_speed_violation)),
+            "angular_speed_violation": float(np.mean(eval_angular_speed_violation)),
             "obstacle_collision": float(np.mean(eval_obstacle_collision)),
             "agent_collision": float(np.mean(eval_agent_collision)),
             "episodes": len(eval_rewards),
         }
         self.evaluation_records.append(summary)
         output = format("Steps: %.2fM, Episodes: %d, Rew: %.2f, Cov:%.2f, Col:%.3f, "
-                        "ObsCol:%.3f, AgentCol:%.3f, SpeedV:%.3f, Out: %.3f, States: %d"
+                        "ObsCol:%.3f, AgentCol:%.3f, SpeedV:%.3f, LinearV:%.3f, AngularV:%.3f, "
+                        "Out: %.3f, States: %d"
                         % (self.total_steps / 1e6, self.total_episodes,
-                           summary["reward"], summary["coverage"], summary["collision"],
-                           summary["obstacle_collision"], summary["agent_collision"],
-                           summary["speed_violation"],
-                           summary["out_range"], summary["done_steps"],
+                            summary["reward"], summary["coverage"], summary["collision"],
+                            summary["obstacle_collision"], summary["agent_collision"],
+                            summary["speed_violation"],
+                            summary["linear_speed_violation"], summary["angular_speed_violation"],
+                            summary["out_range"], summary["done_steps"],
                            ))
         print(output)
         with open(self.data_path + '/log.txt', 'a') as f:
@@ -510,6 +538,10 @@ class MAPPOTrainer:
         self.writer.add_scalar(tags[3], summary["out_range"], log_step)
         self.writer.add_scalar(tags[4], summary["done_steps"], log_step)
         self.writer.add_scalar("Mean Speed Violation Rate", summary["speed_violation"], log_step)
+        self.writer.add_scalar(
+            "Mean Linear Speed Violation Rate", summary["linear_speed_violation"], log_step)
+        self.writer.add_scalar(
+            "Mean Angular Speed Violation Rate", summary["angular_speed_violation"], log_step)
         self.writer.add_scalar("Mean Obstacle Collision Rate", summary["obstacle_collision"], log_step)
         self.writer.add_scalar("Mean Agent Collision Rate", summary["agent_collision"], log_step)
 
@@ -568,11 +600,13 @@ class MAPPOTrainer:
             return
         names = [
             "reward.csv", "coverage.csv", "collision.csv", "outRange.csv", "done_steps.csv",
-            "speed_violation.csv", "obstacle_collision.csv", "agent_collision.csv",
+            "speed_violation.csv", "linear_speed_violation.csv", "angular_speed_violation.csv",
+            "obstacle_collision.csv", "agent_collision.csv",
         ]
         datas = [
             self.rewards, self.coverage, self.collision, self.outRange, self.done_steps,
-            self.speed_violation, self.obstacle_collision, self.agent_collision,
+            self.speed_violation, self.linear_speed_violation, self.angular_speed_violation,
+            self.obstacle_collision, self.agent_collision,
         ]
         for name, data in zip(names, datas):
             np.savetxt(self.data_path + "/" + name, data)
@@ -580,7 +614,8 @@ class MAPPOTrainer:
         with open(summary_path, "w", newline="") as file_obj:
             fields = [
                 "step", "reward", "coverage", "collision", "obstacle_collision",
-                "agent_collision", "speed_violation", "out_range", "done_steps", "episodes",
+                "agent_collision", "speed_violation", "linear_speed_violation",
+                "angular_speed_violation", "out_range", "done_steps", "episodes",
             ]
             writer = csv.DictWriter(file_obj, fieldnames=fields)
             writer.writeheader()
@@ -708,6 +743,8 @@ def collect_stage_points(method, phase, result, stage_offset):
                 "obstacle_collision": float(row["obstacle_collision"]),
                 "agent_collision": float(row["agent_collision"]),
                 "speed_violation": float(row["speed_violation"]),
+                "linear_speed_violation": float(row.get("linear_speed_violation", 0.0)),
+                "angular_speed_violation": float(row.get("angular_speed_violation", 0.0)),
                 "out_range": float(row["out_range"]),
                 "done_steps": float(row["done_steps"]),
                 "run_dir": result["save_root"],
@@ -719,6 +756,7 @@ def write_curriculum_curve(method, output_root, stage_results, points):
     fields = [
         "method", "phase", "algorithm", "global_step", "local_step", "reward", "coverage",
         "collision", "obstacle_collision", "agent_collision", "speed_violation",
+        "linear_speed_violation", "angular_speed_violation",
         "out_range", "done_steps", "run_dir",
     ]
     curve_path = os.path.join(output_root, "{}_curve.csv".format(method))

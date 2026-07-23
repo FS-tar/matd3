@@ -5,7 +5,6 @@ import gym
 from gym import spaces
 import numpy as np
 from scipy.optimize import minimize
-from envs.coverage.CoverageWorld import speed_limit, uses_hard_speed_limit
 from envs.coverage.utils import eva_cost, safe_cost, angle_diff, target_partition
 
 
@@ -46,9 +45,6 @@ class MultiAgentEnv(gym.Env):
 
         self.safe_control = world.arglist.safe_control
         self.border_CBF = world.arglist.border_CBF
-        if self._uses_hard_speed_limit():
-            for agent in self.agents:
-                self._hard_speed_bounds(agent)
 
         # configure spaces
         self.action_space = []
@@ -80,53 +76,6 @@ class MultiAgentEnv(gym.Env):
         self.shared_viewer = shared_viewer
         self.viewers = [None]
         self._reset_render()
-
-    def _uses_hard_speed_limit(self):
-        return uses_hard_speed_limit(self.world.arglist)
-
-    def _max_normalized_action(self):
-        max_action = float(self.world.arglist.max_action)
-        if max_action <= 0.0:
-            raise ValueError("max_action must be greater than zero")
-        return max_action
-
-    def _hard_speed_bounds(self, agent):
-        lower = float(agent.min_speed)
-        upper = float(speed_limit(agent, self.world.arglist))
-        if lower > upper:
-            raise ValueError(
-                "Hard speed limit is infeasible: min_speed={} exceeds "
-                "speed_limit_ratio * max_speed={}."
-                .format(lower, upper))
-        return lower, upper
-
-    def _speed_command_bounds(self, agent):
-        if self._uses_hard_speed_limit():
-            return self._hard_speed_bounds(agent)
-        return 0.0, float(agent.max_speed)
-
-    def _speed_safety_bounds(self, agent):
-        lower = float(agent.min_speed)
-        if self._uses_hard_speed_limit():
-            _, upper = self._hard_speed_bounds(agent)
-        else:
-            upper = float(agent.max_speed)
-        return lower, upper
-
-    def _speed_action_to_command(self, action_value, agent):
-        lower, upper = self._speed_command_bounds(agent)
-        normalized_action = float(np.clip(
-            float(action_value) / self._max_normalized_action(), -1.0, 1.0))
-        return lower + 0.5 * (normalized_action + 1.0) * (upper - lower)
-
-    def _command_speed_to_action(self, speed, agent):
-        lower, upper = self._speed_command_bounds(agent)
-        span = upper - lower
-        if span <= 1e-12:
-            return 0.0
-        normalized_action = 2.0 * (float(speed) - lower) / span - 1.0
-        return self._max_normalized_action() * float(np.clip(
-            normalized_action, -1.0, 1.0))
 
     def step(self, action_n):  # action_n为4*3的列表
         obs_n = []
@@ -166,7 +115,7 @@ class MultiAgentEnv(gym.Env):
 
     def update_CBF(self, agent, action_n):
         # 控制率的边界限制
-        v_min, v_max = self._speed_safety_bounds(agent)
+        v_min, v_max = agent.min_speed, agent.max_speed
         w_max = agent.max_angle_speed
 
         def v_min_bound(x):
@@ -248,7 +197,7 @@ class MultiAgentEnv(gym.Env):
                 rotation = 1 if RR_[0] * RT[1] - RR_[1] * RT[0] > 0 else 0
 
         udes = np.append(action_n, 1)
-        udes[0] = self._speed_action_to_command(udes[0], agent)
+        udes[0] = 0.5 * (udes[0] + 1) * v_max
         udes[1] *= w_max
 
         res = minimize(fun(udes), udes, constraints=cons, method='SLSQP')
@@ -263,8 +212,8 @@ class MultiAgentEnv(gym.Env):
             # print("success")
             safe_action = res.x
 
-        a_n = safe_action[0:2].copy()
-        a_n[0] = self._command_speed_to_action(safe_action[0], agent)
+        a_n = safe_action[0:2]
+        a_n[0] = (2 * safe_action[0] / v_max) - 1
         a_n[1] = safe_action[1] / w_max
 
         return a_n
@@ -319,7 +268,7 @@ class MultiAgentEnv(gym.Env):
 
         if agent.movable:
             # 采用做差的方式进行更新，是因为采用Relu网络得到的输出值域在[0,+inf)
-            agent.action.u[0] = self._speed_action_to_command(action[0], agent)  # miu:线性加速度
+            agent.action.u[0] = 0.5 * (action[0] + 1) * agent.max_speed  # miu:线性加速度
             agent.action.u[1] = action[1] * agent.max_angle_speed  # omega:角加速度
 
     # reset rendering assets

@@ -1,3 +1,4 @@
+import csv
 import os
 import tempfile
 import unittest
@@ -67,14 +68,24 @@ class MAPPOZeroShotTest(unittest.TestCase):
             self.assertEqual([row["constraint"] for row in results], list(ZERO_SHOT_CONSTRAINTS))
             self.assertTrue(os.path.isfile(output_csv))
             self.assertEqual(os.path.getmtime(os.path.join(temp_dir, "mappo.pth")), checkpoint_mtime)
+            with open(output_csv, newline="", encoding="utf-8") as file_obj:
+                self.assertTrue({
+                    "speed_violation_rate",
+                    "linear_speed_violation_rate",
+                    "angular_speed_violation_rate",
+                }.issubset(set(csv.DictReader(file_obj).fieldnames)))
             for row in results:
                 for key, value in row.items():
                     if key != "constraint":
                         self.assertTrue(np.isfinite(value), msg="{} is non-finite for {}".format(key, row))
                 self.assertGreaterEqual(row["coverage"], 0.0)
                 self.assertLessEqual(row["coverage"], 1.0)
-                self.assertGreaterEqual(row["speed_violation_rate"], 0.0)
-                self.assertLessEqual(row["speed_violation_rate"], 1.0)
+                for key in (
+                        "speed_violation_rate",
+                        "linear_speed_violation_rate",
+                        "angular_speed_violation_rate"):
+                    self.assertGreaterEqual(row[key], 0.0)
+                    self.assertLessEqual(row[key], 1.0)
 
 
 if __name__ == "__main__":
