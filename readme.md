@@ -27,7 +27,7 @@ python train_on_policy_aaai.py --algorithm SPO_aaai
 The coverage profiles supplied to an angle/range correction are always
 `[r_cover, angle_cover]`:
 
-- pure angle: `--r_cover 0.30 --angle_cover 100`
+- pure angle: `--r_cover 0.30 --angle_cover 60`
 - pure range: `--r_cover 0.25 --angle_cover 120`
 - CBF: `--obstacle_num 3`
 - speed: a joint linear/angular soft negative constraint; it remains available
@@ -38,7 +38,7 @@ Train or evaluate individual SPO variants:
 
 ```bash
 python train_on_policy.py --algorithm SPO
-python train_on_policy.py --algorithm SPO_angle --r_cover 0.30 --angle_cover 100
+python train_on_policy.py --algorithm SPO_angle --r_cover 0.30 --angle_cover 60
 python train_on_policy.py --algorithm SPO_range --r_cover 0.25 --angle_cover 120
 python train_on_policy.py --algorithm SPO_cbf --obstacle_num 3
 python train_on_policy.py --algorithm SPO_speed --speed_limit_ratio 0.3 --angular_speed_limit_ratio 0.3 --rew_out_speed -10

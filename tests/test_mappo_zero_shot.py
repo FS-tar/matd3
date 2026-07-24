@@ -49,7 +49,7 @@ class MAPPOZeroShotTest(unittest.TestCase):
         self.assertEqual(main_args.obstacle_num, 0)
         self.assertEqual(angle_args.algorithm, "MAPPO_aaai_angle")
         self.assertEqual(angle_args.obstacle_num, 0)
-        self.assertEqual(angle_args.angle_cover, 100)
+        self.assertEqual(angle_args.angle_cover, 60)
         self.assertEqual(angle_args.r_cover, 0.30)
         self.assertEqual(range_args.algorithm, "MAPPO_aaai_range")
         self.assertEqual(range_args.obstacle_num, 0)
@@ -61,7 +61,7 @@ class MAPPOZeroShotTest(unittest.TestCase):
         self.assertEqual(cbf_args.obstacle_num, 3)
 
         for env_args, expected_profile in (
-                (angle_args, np.array([0.30, 100.0])),
+                (angle_args, np.array([0.30, 60.0])),
                 (range_args, np.array([0.25, 120.0]))):
             with self.subTest(algorithm=env_args.algorithm):
                 env = make_env(env_args)

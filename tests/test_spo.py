@@ -301,7 +301,7 @@ class SPOIntegrationTest(unittest.TestCase):
         range_args = make_stage_args(
             base_args, "SPO_range", max_train_steps=10, obstacle_num=0)
 
-        self.assertEqual((angle_args.r_cover, angle_args.angle_cover), (0.30, 100))
+        self.assertEqual((angle_args.r_cover, angle_args.angle_cover), (0.30, 60))
         self.assertEqual((range_args.r_cover, range_args.angle_cover), (0.25, 120))
 
     def test_aaai_curriculum_constraints_share_the_same_base_checkpoint(self):

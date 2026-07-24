@@ -304,7 +304,7 @@ class MAPPOTransferTest(unittest.TestCase):
 
     def test_coverage_constraint_checkpoint_records_and_validates_profile(self):
         for name, algorithm, r_cover, angle_cover in (
-                ("angle", "MAPPO_aaai_angle", 0.30, 100.0),
+                ("angle", "MAPPO_aaai_angle", 0.30, 60.0),
                 ("range", "MAPPO_aaai_range", 0.25, 120.0)):
             with self.subTest(name=name):
                 args = make_args(algorithm, 2)
@@ -334,7 +334,7 @@ class MAPPOTransferTest(unittest.TestCase):
 
         pure_angle_args = make_args("MAPPO_aaai_angle", 2)
         pure_angle_args.r_cover = 0.30
-        pure_angle_args.angle_cover = 100.0
+        pure_angle_args.angle_cover = 60.0
         with self.assertRaisesRegex(ValueError, "coverage constraint profile mismatch"):
             MAPPO(pure_angle_args).load_state_dict(old_mixed_state)
 

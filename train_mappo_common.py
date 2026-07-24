@@ -662,7 +662,7 @@ def has_cli_arg(argv, name):
 def apply_algorithm_defaults(args, argv):
     if is_angle_algorithm(args.algorithm):
         if not has_cli_arg(argv, "--angle_cover"):
-            args.angle_cover = 100
+            args.angle_cover = 60
         if not has_cli_arg(argv, "--r_cover"):
             args.r_cover = 0.30
     elif is_range_algorithm(args.algorithm):
@@ -706,7 +706,7 @@ def make_stage_args(base_args, algorithm, max_train_steps, obstacle_num, load_pa
     args.load_old_model = load_path is not None
     args.load_path = load_path if load_path is not None else getattr(args, "load_path", "")
     if is_angle_algorithm(algorithm):
-        args.angle_cover = 100
+        args.angle_cover = 60
         args.r_cover = 0.30
     elif is_range_algorithm(algorithm):
         args.angle_cover = 120
