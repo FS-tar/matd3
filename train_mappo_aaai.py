@@ -12,6 +12,7 @@ if __name__ == '__main__':
             "MAPPO_aaai_cbf",
             "MAPPO_aaai_speed",
             "MAPPO_aaai_angle",
+            "MAPPO_aaai_range",
             "MAPPO_aaai_speed_head",
             "MAPPO_aaai_angle_head",
         ),

@@ -80,11 +80,15 @@ def is_aaai_constraint_algorithm(algorithm):
     algorithm = str(algorithm)
     family = algorithm_family(algorithm)
     return algorithm.startswith(family + "_aaai_") and algorithm.endswith((
-        "_cbf", "_speed", "_angle", "_speed_head", "_angle_head"))
+        "_cbf", "_speed", "_angle", "_range", "_speed_head", "_angle_head"))
 
 
 def is_angle_algorithm(algorithm):
     return str(algorithm).endswith(("_angle", "_angle_head"))
+
+
+def is_range_algorithm(algorithm):
+    return str(algorithm).endswith("_range")
 
 
 def _obstacle_collision(world):
@@ -660,6 +664,11 @@ def apply_algorithm_defaults(args, argv):
         if not has_cli_arg(argv, "--angle_cover"):
             args.angle_cover = 100
         if not has_cli_arg(argv, "--r_cover"):
+            args.r_cover = 0.30
+    elif is_range_algorithm(args.algorithm):
+        if not has_cli_arg(argv, "--angle_cover"):
+            args.angle_cover = 120
+        if not has_cli_arg(argv, "--r_cover"):
             args.r_cover = 0.25
 
 
@@ -698,6 +707,9 @@ def make_stage_args(base_args, algorithm, max_train_steps, obstacle_num, load_pa
     args.load_path = load_path if load_path is not None else getattr(args, "load_path", "")
     if is_angle_algorithm(algorithm):
         args.angle_cover = 100
+        args.r_cover = 0.30
+    elif is_range_algorithm(algorithm):
+        args.angle_cover = 120
         args.r_cover = 0.25
     return args
 
@@ -709,14 +721,14 @@ def stage_specs(method, family="MAPPO"):
         return (
             ("base", family, 0),
             ("angle", family + "_angle", 0),
-            ("speed", family + "_speed", 0),
+            ("range", family + "_range", 0),
             ("cbf", family + "_cbf", 3),
         )
     if method == "ours":
         return (
             ("base", family + "_aaai", 0),
             ("angle", family + "_aaai_angle", 0),
-            ("speed", family + "_aaai_speed", 0),
+            ("range", family + "_aaai_range", 0),
             ("cbf", family + "_aaai_cbf", 3),
         )
     raise ValueError("Unknown curriculum method: {}".format(method))

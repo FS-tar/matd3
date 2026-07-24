@@ -12,10 +12,12 @@ from torch.distributions import Normal
 
 from algorithms.mappo import CONSTRAINT_ADAPTER_VERSION, MAPPO
 from algorithms.spo import SPO
+from train_on_policy import ALGORITHMS
 from train_on_policy_common import (
     checkpoint_filename_for_algorithm,
     collect_stage_points,
     get_on_policy_config,
+    make_stage_args,
     make_policy,
     policy_class_for_algorithm,
     run_on_policy_curriculum,
@@ -99,8 +101,8 @@ class SPOIntegrationTest(unittest.TestCase):
 
     def test_policy_factory_routes_all_algorithm_variants(self):
         suffixes = (
-            "", "_cbf", "_speed", "_angle", "_aaai", "_aaai_cbf",
-            "_aaai_speed", "_aaai_angle", "_aaai_speed_head",
+            "", "_cbf", "_speed", "_angle", "_range", "_aaai", "_aaai_cbf",
+            "_aaai_speed", "_aaai_angle", "_aaai_range", "_aaai_speed_head",
             "_aaai_angle_head",
         )
         for family, expected_class in (("MAPPO", MAPPO), ("SPO", SPO)):
@@ -113,10 +115,18 @@ class SPOIntegrationTest(unittest.TestCase):
                         checkpoint_filename_for_algorithm(algorithm),
                         family.lower() + ".pth",
                     )
+        self.assertTrue({
+            "MAPPO_range", "MAPPO_aaai_range", "SPO_range", "SPO_aaai_range",
+        }.issubset(ALGORITHMS))
 
     def test_mappo_and_spo_share_identical_initial_networks(self):
         seed = 2026
-        for suffix, obs_new_dim in (("_aaai", 0), ("_aaai_cbf", 2), ("_aaai_speed", 4)):
+        for suffix, obs_new_dim in (
+                ("_aaai", 0),
+                ("_aaai_cbf", 2),
+                ("_aaai_speed", 4),
+                ("_aaai_angle", 2),
+                ("_aaai_range", 2)):
             with self.subTest(suffix=suffix):
                 torch.manual_seed(seed)
                 mappo = MAPPO(make_args("MAPPO" + suffix, obs_new_dim, seed=seed))
@@ -132,7 +142,7 @@ class SPOIntegrationTest(unittest.TestCase):
                         spo.critic.state_dict().values()):
                     self.assertTrue(torch.equal(mappo_value, spo_value))
 
-                if suffix.endswith(("cbf", "speed")):
+                if suffix.endswith(("cbf", "speed", "angle", "range")):
                     obs = torch.randn(3, mappo.N, mappo.obs_dim)
                     obs_new = torch.randn(3, mappo.N, mappo.obs_new_dim)
                     with torch.no_grad():
@@ -177,6 +187,29 @@ class SPOIntegrationTest(unittest.TestCase):
                 constraint_mean, _ = constraint.actor_distribution(
                     obs, obs_new, main_obs=obs)
             self.assertTrue(torch.equal(base_mean, constraint_mean))
+
+    def test_two_dim_spo_range_adapter_loads_the_spo_main_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = SPO(make_args("SPO_aaai", obs_new_dim=0, seed=2026))
+            base.save_model(directory)
+            constraint = SPO(make_args("SPO_aaai_range", obs_new_dim=2, seed=2026))
+            constraint.load_aaai_backbone(directory)
+
+            obs = torch.randn(2, constraint.N, constraint.obs_dim)
+            obs_new = torch.randn(2, constraint.N, constraint.obs_new_dim)
+            with torch.no_grad():
+                base_mean, _ = base.actor_distribution(
+                    obs, torch.empty(2, constraint.N, 0))
+                constraint_mean, _ = constraint.actor_distribution(
+                    obs, obs_new, main_obs=obs)
+                correction = constraint.actor.constraint_correction(
+                    obs.reshape(-1, constraint.obs_dim),
+                    obs_new.reshape(-1, constraint.obs_new_dim),
+                    torch.arange(constraint.N).repeat(obs.shape[0]),
+                    main_obs=obs.reshape(-1, constraint.obs_dim),
+                )
+            self.assertTrue(torch.equal(base_mean, constraint_mean))
+            self.assertTrue(torch.equal(correction, torch.zeros_like(correction)))
 
     def test_spo_checkpoint_and_finite_update(self):
         policy = make_policy(make_args("SPO_aaai_cbf", obs_new_dim=2))
@@ -249,17 +282,27 @@ class SPOIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(
             [item[1] for item in stage_specs("baseline", "SPO")],
-            ["SPO", "SPO_angle", "SPO_speed", "SPO_cbf"],
+            ["SPO", "SPO_angle", "SPO_range", "SPO_cbf"],
         )
         self.assertEqual(
             [item[1] for item in stage_specs("ours", "SPO")],
             [
                 "SPO_aaai",
                 "SPO_aaai_angle",
-                "SPO_aaai_speed",
+                "SPO_aaai_range",
                 "SPO_aaai_cbf",
             ],
         )
+
+    def test_curriculum_stage_args_keep_angle_and_range_pure(self):
+        base_args = get_on_policy_config().parse_args([])
+        angle_args = make_stage_args(
+            base_args, "SPO_angle", max_train_steps=10, obstacle_num=0)
+        range_args = make_stage_args(
+            base_args, "SPO_range", max_train_steps=10, obstacle_num=0)
+
+        self.assertEqual((angle_args.r_cover, angle_args.angle_cover), (0.30, 100))
+        self.assertEqual((range_args.r_cover, range_args.angle_cover), (0.25, 120))
 
     def test_aaai_curriculum_constraints_share_the_same_base_checkpoint(self):
         base_args = SimpleNamespace(
@@ -344,7 +387,7 @@ class SPOIntegrationTest(unittest.TestCase):
             [
                 "SPO_aaai",
                 "SPO_aaai_angle",
-                "SPO_aaai_speed",
+                "SPO_aaai_range",
                 "SPO_aaai_cbf",
             ],
         )
@@ -365,6 +408,82 @@ class SPOIntegrationTest(unittest.TestCase):
         for row in curve_rows:
             self.assertEqual(float(row["linear_speed_violation"]), 0.0)
             self.assertEqual(float(row["angular_speed_violation"]), 0.0)
+
+    def test_baseline_curriculum_constraints_start_from_scratch(self):
+        base_args = SimpleNamespace(
+            algorithm="SPO",
+            actor_output_gain=0.01,
+            constraint_train_steps=2,
+            max_train_steps=3,
+            env_name="coverage",
+            load_path="",
+        )
+        calls = []
+
+        def fake_training(args, argv, require_constraint_checkpoint):
+            calls.append((
+                args.algorithm,
+                args.load_path,
+                require_constraint_checkpoint,
+            ))
+            save_root = os.path.abspath(
+                os.path.join("fake_runs", args.algorithm))
+            data_path = os.path.join(save_root, "data")
+            checkpoint_path = os.path.join(save_root, "checkpoint")
+            os.makedirs(data_path, exist_ok=True)
+            os.makedirs(checkpoint_path, exist_ok=True)
+            with open(
+                    os.path.join(data_path, "evaluation_summary.csv"),
+                    "w",
+                    newline="",
+                    encoding="utf-8",
+            ) as file_obj:
+                fields = [
+                    "step", "reward", "coverage", "collision",
+                    "obstacle_collision", "agent_collision",
+                    "speed_violation", "out_range", "done_steps",
+                ]
+                writer = csv.DictWriter(file_obj, fieldnames=fields)
+                writer.writeheader()
+                writer.writerow({
+                    "step": 1,
+                    "reward": 0,
+                    "coverage": 0,
+                    "collision": 0,
+                    "obstacle_collision": 0,
+                    "agent_collision": 0,
+                    "speed_violation": 0,
+                    "out_range": 0,
+                    "done_steps": 1,
+                })
+            return {
+                "algorithm": args.algorithm,
+                "save_root": save_root,
+                "model_path": checkpoint_path,
+                "data_path": data_path,
+                "run_path": os.path.join(save_root, "runs"),
+                "last_model_path": checkpoint_path,
+                "total_steps": 1,
+                "total_episodes": 1,
+            }
+
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                with mock.patch(
+                        "train_mappo_common.run_on_policy_training_from_args",
+                        side_effect=fake_training):
+                    run_on_policy_curriculum(base_args, "baseline", argv=[])
+            finally:
+                os.chdir(old_cwd)
+
+        self.assertEqual(
+            [call[0] for call in calls],
+            ["SPO", "SPO_angle", "SPO_range", "SPO_cbf"],
+        )
+        self.assertEqual([call[1] for call in calls], ["", "", "", ""])
+        self.assertEqual([call[2] for call in calls], [False, False, False, False])
 
     def test_collect_stage_points_preserves_joint_speed_metrics(self):
         with tempfile.TemporaryDirectory() as directory:

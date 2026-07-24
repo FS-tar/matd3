@@ -41,6 +41,7 @@ class MAPPOZeroShotTest(unittest.TestCase):
         args = self.make_args()
         main_args = make_environment_args(args, "main")
         angle_args = make_environment_args(args, "angle")
+        range_args = make_environment_args(args, "range")
         speed_args = make_environment_args(args, "speed")
         cbf_args = make_environment_args(args, "cbf")
 
@@ -49,11 +50,28 @@ class MAPPOZeroShotTest(unittest.TestCase):
         self.assertEqual(angle_args.algorithm, "MAPPO_aaai_angle")
         self.assertEqual(angle_args.obstacle_num, 0)
         self.assertEqual(angle_args.angle_cover, 100)
-        self.assertEqual(angle_args.r_cover, 0.25)
+        self.assertEqual(angle_args.r_cover, 0.30)
+        self.assertEqual(range_args.algorithm, "MAPPO_aaai_range")
+        self.assertEqual(range_args.obstacle_num, 0)
+        self.assertEqual(range_args.angle_cover, 120)
+        self.assertEqual(range_args.r_cover, 0.25)
         self.assertEqual(speed_args.algorithm, "MAPPO_aaai_speed")
         self.assertEqual(speed_args.obstacle_num, 0)
         self.assertEqual(cbf_args.algorithm, "MAPPO_aaai_cbf")
         self.assertEqual(cbf_args.obstacle_num, 3)
+
+        for env_args, expected_profile in (
+                (angle_args, np.array([0.30, 100.0])),
+                (range_args, np.array([0.25, 120.0]))):
+            with self.subTest(algorithm=env_args.algorithm):
+                env = make_env(env_args)
+                try:
+                    _, obs_new_n = env.reset()
+                    self.assertEqual(env.observation_new_space[0].shape, (2,))
+                    for obs_new in obs_new_n:
+                        np.testing.assert_allclose(obs_new, expected_profile)
+                finally:
+                    env.close()
 
     def test_zero_shot_evaluates_all_environments_without_training(self):
         args = self.make_args()

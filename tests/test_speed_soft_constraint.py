@@ -131,8 +131,10 @@ class SoftSpeedConstraintTest(unittest.TestCase):
         for algorithm, expected_obs_new_dim in (
                 ("SPO", 0),
                 ("SPO_angle", 2),
+                ("SPO_range", 2),
                 ("SPO_cbf", 0),
                 ("SPO_aaai_angle", 2),
+                ("SPO_aaai_range", 2),
                 ("SPO_aaai_cbf", 0)):
             with self.subTest(algorithm=algorithm):
                 env = self._make_env(algorithm=algorithm)

@@ -12,10 +12,12 @@ if __name__ == '__main__':
             "MAPPO_cbf",
             "MAPPO_speed",
             "MAPPO_angle",
+            "MAPPO_range",
             "MAPPO_aaai",
             "MAPPO_aaai_cbf",
             "MAPPO_aaai_speed",
             "MAPPO_aaai_angle",
+            "MAPPO_aaai_range",
         ),
         require_constraint_checkpoint=True,
     )

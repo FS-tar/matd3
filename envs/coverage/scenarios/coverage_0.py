@@ -262,10 +262,11 @@ class Scenario(BaseScenario):
             ]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
-        elif is_constraint_algorithm(self.algorithm, "angle"):
+        elif (is_constraint_algorithm(self.algorithm, "angle")
+              or is_constraint_algorithm(self.algorithm, "range")):
             info_new = [agent.r_cover, agent.angle_cover]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
-                              info_agents + info_pois), np.array(info_new)]
+                               info_agents + info_pois), np.array(info_new)]
         else:
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]

@@ -19,7 +19,7 @@ from train_on_policy_common import (
 )
 
 
-ZERO_SHOT_CONSTRAINTS = ("main", "angle", "speed", "cbf")
+ZERO_SHOT_CONSTRAINTS = ("main", "angle", "range", "speed", "cbf")
 
 
 def get_zero_shot_config():

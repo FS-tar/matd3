@@ -7,27 +7,51 @@ workers, trainer, and AAAI constraint-transfer pipeline. SPO only replaces the
 policy surrogate loss and uses `--spo_epsilon` (default `0.2`) plus the
 independent `spo.pth` checkpoint.
 
-Run a complete baseline curriculum (base, angle, speed, CBF):
+Run a complete positive-transfer baseline curriculum (base, angle, range, CBF).
+Each constraint stage trains from scratch:
 
 ```bash
 python train_on_policy_main.py --algorithm MAPPO
 python train_on_policy_main.py --algorithm SPO
 ```
 
-Run a complete AAAI curriculum (base first, then angle, speed, and CBF loading
-that same base checkpoint):
+Run a complete AAAI curriculum (base first, then angle, range, and CBF). Each
+constraint stage loads that same base checkpoint independently, rather than a
+checkpoint from a preceding constraint stage:
 
 ```bash
 python train_on_policy_aaai.py --algorithm MAPPO_aaai
 python train_on_policy_aaai.py --algorithm SPO_aaai
 ```
 
-Train or evaluate one SPO variant:
+The coverage profiles supplied to an angle/range correction are always
+`[r_cover, angle_cover]`:
+
+- pure angle: `--r_cover 0.30 --angle_cover 100`
+- pure range: `--r_cover 0.25 --angle_cover 120`
+- CBF: `--obstacle_num 3`
+- speed: a joint linear/angular soft negative constraint; it remains available
+  as a standalone run but is intentionally excluded from the positive-transfer
+  curriculum.
+
+Train or evaluate individual SPO variants:
 
 ```bash
 python train_on_policy.py --algorithm SPO
-python train_on_policy.py --algorithm SPO_aaai_speed --load_old_model true --load_path <checkpoint-dir>
+python train_on_policy.py --algorithm SPO_angle --r_cover 0.30 --angle_cover 100
+python train_on_policy.py --algorithm SPO_range --r_cover 0.25 --angle_cover 120
+python train_on_policy.py --algorithm SPO_cbf --obstacle_num 3
+python train_on_policy.py --algorithm SPO_speed --speed_limit_ratio 0.3 --angular_speed_limit_ratio 0.3 --rew_out_speed -10
+python train_on_policy.py --algorithm SPO_aaai_range --r_cover 0.25 --angle_cover 120 --load_old_model true --load_path <checkpoint-dir>
 python evaluate_on_policy_zero_shot.py --algorithm SPO_aaai --load_path <checkpoint-dir>
+```
+
+The helper script defaults to the three positive constraints, while preserving
+speed as an explicit optional run:
+
+```bash
+bash scripts/train_mappo_aaai_constraints.sh
+CONSTRAINTS="speed" bash scripts/train_mappo_aaai_constraints.sh
 ```
 
 ## 项目简介

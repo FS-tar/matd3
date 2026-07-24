@@ -13,7 +13,8 @@ EPS = 1e-6
 POLICY_VERSION = 2
 CONSTRAINT_ADAPTER_VERSION = 7
 INITIAL_RATIO_TOLERANCE = 1e-3
-CONSTRAINT_SUFFIXES = ("_cbf", "_speed", "_angle", "_speed_head", "_angle_head")
+CONSTRAINT_SUFFIXES = (
+    "_cbf", "_speed", "_angle", "_range", "_speed_head", "_angle_head")
 
 
 def algorithm_family(algorithm):
@@ -30,6 +31,16 @@ def has_constraint_layer(algorithm):
 
 def trains_constraint_head(algorithm):
     return str(algorithm).endswith(("_speed_head", "_angle_head"))
+
+
+def coverage_constraint_name(algorithm):
+    """Return the coverage-profile constraint carried by an algorithm, if any."""
+    algorithm = str(algorithm)
+    if algorithm.endswith(("_angle", "_angle_head")):
+        return "angle"
+    if algorithm.endswith("_range"):
+        return "range"
+    return None
 
 
 def is_aaai_algorithm(algorithm):
@@ -339,11 +350,91 @@ class MAPPO:
             reference_critic = MAPPOCritic(reference_args)
         self.critic.load_state_dict(reference_critic.state_dict())
 
+    def _coverage_constraint_profile(self):
+        """Describe a coverage constraint checkpoint independently of tensor shapes."""
+        constraint_name = coverage_constraint_name(self.args.algorithm)
+        if constraint_name is None:
+            return None
+        r_cover = getattr(self.args, "r_cover", None)
+        angle_cover = getattr(self.args, "angle_cover", None)
+        return {
+            "name": constraint_name,
+            "schema": "coverage_profile_v1",
+            "obs_new_dim": int(self.obs_new_dim),
+            "r_cover": None if r_cover is None else float(r_cover),
+            "angle_cover": None if angle_cover is None else float(angle_cover),
+        }
+
+    def _saved_constraint_obs_dim(self, state):
+        """Read a saved constraint-observation width, including pre-metadata checkpoints."""
+        saved_dim = state.get("constraint_obs_dim")
+        if saved_dim is not None:
+            return int(saved_dim)
+
+        actor_state = state.get("actor")
+        if not isinstance(actor_state, dict):
+            return None
+        if "middle.0.weight" in actor_state:
+            middle_input_dim = int(actor_state["middle.0.weight"].shape[1])
+            return middle_input_dim - (
+                self.obs_dim + self.N + self.actor.hidden_dim + self.action_dim)
+        if "actor.0.weight" in actor_state:
+            actor_input_dim = int(actor_state["actor.0.weight"].shape[1])
+            return actor_input_dim - (self.obs_dim + self.N)
+        return None
+
+    def _validate_constraint_checkpoint(self, state):
+        if not has_constraint_layer(self.args.algorithm):
+            return
+
+        saved_dim = self._saved_constraint_obs_dim(state)
+        if saved_dim is not None and saved_dim != self.obs_new_dim:
+            raise ValueError(
+                "{} constraint observation width mismatch: checkpoint uses {}, "
+                "current task uses {}. This constraint checkpoint cannot be resumed."
+                .format(self.algorithm_name, saved_dim, self.obs_new_dim))
+
+        current_profile = self._coverage_constraint_profile()
+        if current_profile is None:
+            return
+        saved_profile = state.get("constraint_profile")
+        if not isinstance(saved_profile, dict):
+            raise ValueError(
+                "{} {} checkpoint is missing its coverage constraint profile. "
+                "Legacy mixed angle checkpoints must be retrained from the main policy."
+                .format(self.algorithm_name, current_profile["name"]))
+
+        profile_keys = ("name", "schema", "obs_new_dim")
+        if any(saved_profile.get(key) != current_profile[key] for key in profile_keys):
+            raise ValueError(
+                "{} coverage constraint profile is incompatible with the current {} task. "
+                "Retrain this layer from the main policy."
+                .format(self.algorithm_name, current_profile["name"]))
+        for key in ("r_cover", "angle_cover"):
+            saved_value = saved_profile.get(key)
+            current_value = current_profile[key]
+            if saved_value is None or current_value is None:
+                if saved_value != current_value:
+                    raise ValueError(
+                        "{} coverage constraint profile is missing {}. "
+                        "Retrain this layer from the main policy."
+                        .format(self.algorithm_name, key))
+            elif not np.isclose(float(saved_value), float(current_value)):
+                raise ValueError(
+                    "{} coverage constraint profile mismatch for {}: checkpoint={}, current={}. "
+                    "Retrain this layer from the main policy."
+                    .format(
+                        self.algorithm_name, key, saved_value, current_value))
+
     def state_dict(self):
         state = {
             "policy_version": POLICY_VERSION,
             "constraint_adapter_version": (
                 CONSTRAINT_ADAPTER_VERSION if self.actor.use_middle else None),
+            "constraint_obs_dim": (
+                int(self.obs_new_dim)
+                if has_constraint_layer(self.args.algorithm) else None),
+            "constraint_profile": self._coverage_constraint_profile(),
             "actor": copy.deepcopy(self.actor.state_dict()),
             "critic": copy.deepcopy(self.critic.state_dict()),
             "obs_rms": self.obs_rms.state_dict(),
@@ -376,6 +467,7 @@ class MAPPO:
                         CONSTRAINT_ADAPTER_VERSION,
                     )
                 )
+        self._validate_constraint_checkpoint(state)
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
         self.obs_rms.load_state_dict(state["obs_rms"])

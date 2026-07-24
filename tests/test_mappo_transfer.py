@@ -279,6 +279,71 @@ class MAPPOTransferTest(unittest.TestCase):
             self.assertTrue(torch.equal(base_mean, constraint_mean))
             self.assertTrue(torch.equal(correction, torch.zeros_like(correction)))
 
+    def test_two_dim_range_adapter_loads_a_main_checkpoint_with_zero_residual(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = self._make_base_checkpoint(directory)
+            constraint = MAPPO(make_args("MAPPO_aaai_range", 2, seed=97531))
+            constraint.load_aaai_backbone(directory)
+
+            obs = torch.randn(3, constraint.N, constraint.obs_dim)
+            obs_new = torch.randn(3, constraint.N, constraint.obs_new_dim)
+            with torch.no_grad():
+                base_mean, _ = base.actor_distribution(
+                    obs, torch.empty(3, constraint.N, 0))
+                constraint_mean, _ = constraint.actor_distribution(
+                    obs, obs_new, main_obs=obs)
+                correction = constraint.actor.constraint_correction(
+                    obs.reshape(-1, constraint.obs_dim),
+                    obs_new.reshape(-1, constraint.obs_new_dim),
+                    torch.arange(constraint.N).repeat(obs.shape[0]),
+                    main_obs=obs.reshape(-1, constraint.obs_dim),
+                )
+
+            self.assertTrue(torch.equal(base_mean, constraint_mean))
+            self.assertTrue(torch.equal(correction, torch.zeros_like(correction)))
+
+    def test_coverage_constraint_checkpoint_records_and_validates_profile(self):
+        for name, algorithm, r_cover, angle_cover in (
+                ("angle", "MAPPO_aaai_angle", 0.30, 100.0),
+                ("range", "MAPPO_aaai_range", 0.25, 120.0)):
+            with self.subTest(name=name):
+                args = make_args(algorithm, 2)
+                args.r_cover = r_cover
+                args.angle_cover = angle_cover
+                policy = MAPPO(args)
+                state = policy.state_dict()
+
+                self.assertEqual(state["constraint_obs_dim"], 2)
+                self.assertEqual(state["constraint_profile"], {
+                    "name": name,
+                    "schema": "coverage_profile_v1",
+                    "obs_new_dim": 2,
+                    "r_cover": r_cover,
+                    "angle_cover": angle_cover,
+                })
+
+                restored_args = make_args(algorithm, 2)
+                restored_args.r_cover = r_cover
+                restored_args.angle_cover = angle_cover
+                MAPPO(restored_args).load_state_dict(state)
+
+        old_mixed_args = make_args("MAPPO_aaai_angle", 2)
+        old_mixed_args.r_cover = 0.25
+        old_mixed_args.angle_cover = 100.0
+        old_mixed_state = MAPPO(old_mixed_args).state_dict()
+
+        pure_angle_args = make_args("MAPPO_aaai_angle", 2)
+        pure_angle_args.r_cover = 0.30
+        pure_angle_args.angle_cover = 100.0
+        with self.assertRaisesRegex(ValueError, "coverage constraint profile mismatch"):
+            MAPPO(pure_angle_args).load_state_dict(old_mixed_state)
+
+        legacy_mixed_state = copy.deepcopy(old_mixed_state)
+        legacy_mixed_state.pop("constraint_profile")
+        legacy_mixed_state.pop("constraint_obs_dim")
+        with self.assertRaisesRegex(ValueError, "missing its coverage constraint profile"):
+            MAPPO(pure_angle_args).load_state_dict(legacy_mixed_state)
+
     def test_residual_constraint_checkpoint_has_v7_and_rejects_v6(self):
         policy = MAPPO(make_args("MAPPO_aaai_angle", 2))
         state = policy.state_dict()
@@ -349,7 +414,8 @@ class MAPPOTransferTest(unittest.TestCase):
         self.assertTrue(torch.allclose(rollout_logprob, evaluated_logprob, atol=1e-6))
 
     def test_probability_shapes_match_for_baseline_and_constraint(self):
-        for algorithm, obs_new_dim in (("MAPPO", 0), ("MAPPO_aaai_speed", 4)):
+        for algorithm, obs_new_dim in (
+                ("MAPPO", 0), ("MAPPO_aaai_speed", 4), ("MAPPO_aaai_range", 2)):
             with self.subTest(algorithm=algorithm):
                 policy = MAPPO(make_args(algorithm, obs_new_dim))
                 batch_size = 3

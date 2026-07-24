@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run MAPPO_aaai or SPO_aaai first, then train its three constraint variants
-# from the latest matching AAAI checkpoint.
+# Run MAPPO_aaai or SPO_aaai first, then train its three positive-transfer
+# constraint variants from the same matching AAAI checkpoint.
 #
 # Usage:
 #   bash scripts/train_mappo_aaai_constraints.sh
@@ -10,22 +10,27 @@ set -euo pipefail
 # Optional environment variables:
 #   BASE_COMMON_ARGS     Args for MAPPO_aaai. Defaults to obstacle_num=0.
 #   CBF_COMMON_ARGS      Args for MAPPO_aaai_cbf. Defaults to obstacle_num=3.
-#   SPEED_COMMON_ARGS    Args for MAPPO_aaai_speed. Defaults to obstacle_num=0.
-#   ANGLE_COMMON_ARGS    Args for MAPPO_aaai_angle. Defaults to obstacle_num=0.
+#   SPEED_COMMON_ARGS    Args for MAPPO_aaai_speed. Defaults to obstacle_num=0;
+#                        speed is optional and is not in the default curriculum.
+#   ANGLE_COMMON_ARGS    Args for MAPPO_aaai_angle. Defaults to r_cover=0.30,
+#                        angle_cover=100.
+#   RANGE_COMMON_ARGS    Args for MAPPO_aaai_range. Defaults to r_cover=0.25,
+#                        angle_cover=120.
 #   COMMON_ARGS          Backward-compatible fallback for all arg groups.
 #   ALGORITHM_FAMILY     MAPPO or SPO. Defaults to MAPPO.
 #   ACTOR_OUTPUT_GAIN    Actor output gain. Defaults to 0.01.
 #   TRAIN_BASE           true/false. If false, set AAAI_BASE_PATH or use latest checkpoint.
 #   AAAI_BASE_PATH       Existing AAAI model directory containing its checkpoint.
 #   LOG_ROOT             Directory for tee logs.
-#   CONSTRAINTS          Space-separated suffixes. Defaults to "angle speed cbf".
+#   CONSTRAINTS          Space-separated suffixes. Defaults to "angle range cbf".
+#                        Supported values: angle, range, cbf, speed.
 
 cd "$(dirname "$0")/.."
 
 ACTOR_OUTPUT_GAIN="${ACTOR_OUTPUT_GAIN:-0.01}"
 ALGORITHM_FAMILY="${ALGORITHM_FAMILY:-MAPPO}"
 TRAIN_BASE="${TRAIN_BASE:-true}"
-CONSTRAINTS="${CONSTRAINTS:-angle speed cbf}"
+CONSTRAINTS="${CONSTRAINTS:-angle range cbf}"
 FAMILY_LOWER="$(printf '%s' "$ALGORITHM_FAMILY" | tr '[:upper:]' '[:lower:]')"
 CHECKPOINT_FILENAME="${FAMILY_LOWER}.pth"
 LOG_ROOT="${LOG_ROOT:-logs/${FAMILY_LOWER}_aaai_constraints_$(date +%m%d_%H%M%S)}"
@@ -51,12 +56,14 @@ DEFAULT_SHARED_ARGS="\
 DEFAULT_BASE_ARGS="--obstacle_num 0 ${DEFAULT_SHARED_ARGS}"
 DEFAULT_CBF_ARGS="--obstacle_num 3 ${DEFAULT_SHARED_ARGS}"
 DEFAULT_SPEED_ARGS="--obstacle_num 0 ${DEFAULT_SHARED_ARGS}"
-DEFAULT_ANGLE_ARGS="--obstacle_num 0 --angle_cover 100 --r_cover 0.25 ${DEFAULT_SHARED_ARGS}"
+DEFAULT_ANGLE_ARGS="--obstacle_num 0 --angle_cover 100 --r_cover 0.30 ${DEFAULT_SHARED_ARGS}"
+DEFAULT_RANGE_ARGS="--obstacle_num 0 --angle_cover 120 --r_cover 0.25 ${DEFAULT_SHARED_ARGS}"
 
 BASE_COMMON_ARGS="${BASE_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_BASE_ARGS}}"
 CBF_COMMON_ARGS="${CBF_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_CBF_ARGS}}"
 SPEED_COMMON_ARGS="${SPEED_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_SPEED_ARGS}}"
 ANGLE_COMMON_ARGS="${ANGLE_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_ANGLE_ARGS}}"
+RANGE_COMMON_ARGS="${RANGE_COMMON_ARGS:-${COMMON_ARGS:-$DEFAULT_RANGE_ARGS}}"
 
 mkdir -p "$LOG_ROOT"
 
@@ -87,6 +94,7 @@ echo "Base args: ${BASE_COMMON_ARGS}"
 echo "CBF args: ${CBF_COMMON_ARGS}"
 echo "Speed args: ${SPEED_COMMON_ARGS}"
 echo "Angle args: ${ANGLE_COMMON_ARGS}"
+echo "Range args: ${RANGE_COMMON_ARGS}"
 echo "Constraints: ${CONSTRAINTS}"
 echo "Log root: ${LOG_ROOT}"
 
@@ -124,8 +132,11 @@ for suffix in $CONSTRAINTS; do
         angle)
             CONSTRAINT_ARGS_ARRAY=($ANGLE_COMMON_ARGS)
             ;;
+        range)
+            CONSTRAINT_ARGS_ARRAY=($RANGE_COMMON_ARGS)
+            ;;
         *)
-            echo "ERROR: Unsupported constraint suffix '${suffix}'. Use cbf, speed, or angle." >&2
+            echo "ERROR: Unsupported constraint suffix '${suffix}'. Use angle, range, cbf, or speed." >&2
             exit 1
             ;;
     esac
