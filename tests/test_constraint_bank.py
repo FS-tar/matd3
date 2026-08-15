@@ -7,10 +7,12 @@ implementation.
 """
 
 import copy
+import csv
 import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
@@ -31,7 +33,12 @@ from algorithms.spo import SPO
 from configs import get_config
 from envs.coverage.CoverageWorld import is_constraint_algorithm
 from envs.make_env import make_env
-from train_mappo_common import MAPPOTrainer, load_constraint_bank_policy_from_one_hot
+from train_mappo_common import (
+    MAPPOTrainer,
+    constraint_bank_stage_specs,
+    load_constraint_bank_policy_from_one_hot,
+    run_on_policy_curriculum,
+)
 
 
 def make_bank_args(task, obstacle_num=3):
@@ -157,6 +164,100 @@ class ConstraintBankEnvironmentTest(unittest.TestCase):
         args = get_config().parse_args(["--algorithm", "MAPPO_aaai_bank"])
         with self.assertRaisesRegex(ValueError, "requires --constraint_task"):
             make_env(args)
+
+
+class ConstraintBankCurriculumTest(unittest.TestCase):
+    def test_curriculum_runs_main_then_three_slots_with_one_bank(self):
+        self.assertEqual(
+            constraint_bank_stage_specs("SPO"),
+            (
+                ("base", "SPO_aaai", 0, None),
+                ("angle", "SPO_aaai_bank", 0, "angle"),
+                ("range", "SPO_aaai_bank", 0, "range"),
+                ("cbf", "SPO_aaai_bank", 3, "cbf"),
+            ),
+        )
+        base_args = SimpleNamespace(
+            algorithm="SPO_aaai_bank",
+            actor_output_gain=0.01,
+            constraint_train_steps=2,
+            max_train_steps=3,
+            env_name="coverage",
+            load_path="",
+            load_old_model=False,
+            constraint_task=None,
+            constraint_bank_path=None,
+            constraint_bank_mode="train",
+            overwrite_constraint_slot=False,
+        )
+        calls = []
+
+        def fake_training(args, argv, require_constraint_checkpoint):
+            calls.append((copy.deepcopy(args), require_constraint_checkpoint))
+            task = getattr(args, "constraint_task", None) or "base"
+            save_root = os.path.abspath(os.path.join(
+                "fake_runs", "{}_{}".format(args.algorithm, task)))
+            data_path = os.path.join(save_root, "data")
+            checkpoint_path = os.path.join(save_root, "checkpoint")
+            os.makedirs(data_path, exist_ok=True)
+            os.makedirs(checkpoint_path, exist_ok=True)
+            with open(
+                    os.path.join(data_path, "evaluation_summary.csv"),
+                    "w", newline="", encoding="utf-8") as file_obj:
+                fields = [
+                    "step", "reward", "coverage", "collision",
+                    "obstacle_collision", "agent_collision",
+                    "speed_violation", "out_range", "done_steps",
+                ]
+                writer = csv.DictWriter(file_obj, fieldnames=fields)
+                writer.writeheader()
+                writer.writerow({field: 0 for field in fields})
+            if args.algorithm == "SPO_aaai":
+                open(os.path.join(checkpoint_path, "spo.pth"), "wb").close()
+            return {
+                "algorithm": args.algorithm,
+                "save_root": save_root,
+                "model_path": checkpoint_path,
+                "data_path": data_path,
+                "run_path": os.path.join(save_root, "runs"),
+                "last_model_path": checkpoint_path,
+                "total_steps": 1,
+                "total_episodes": 1,
+            }
+
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                with mock.patch(
+                        "train_mappo_common.run_on_policy_training_from_args",
+                        side_effect=fake_training):
+                    output_root = run_on_policy_curriculum(
+                        base_args, "ours", argv=[])
+                bank_path = os.path.abspath(
+                    os.path.join(output_root, "constraint_bank.pth"))
+            finally:
+                os.chdir(old_cwd)
+
+        args_calls = [item[0] for item in calls]
+        self.assertEqual(
+            [args.algorithm for args in args_calls],
+            ["SPO_aaai"] + ["SPO_aaai_bank"] * 3,
+        )
+        self.assertEqual(
+            [getattr(args, "constraint_task", None) for args in args_calls],
+            [None, "angle", "range", "cbf"],
+        )
+        self.assertEqual(
+            [args.constraint_bank_path for args in args_calls[1:]],
+            [bank_path, bank_path, bank_path],
+        )
+        self.assertTrue(args_calls[1].load_path.endswith(
+            os.path.join("SPO_aaai_base", "checkpoint")))
+        self.assertTrue(args_calls[1].load_old_model)
+        self.assertFalse(args_calls[2].load_old_model)
+        self.assertFalse(args_calls[3].load_old_model)
+        self.assertEqual([item[1] for item in calls], [False] * 4)
 
 
 class ConstraintBankPolicyTest(unittest.TestCase):

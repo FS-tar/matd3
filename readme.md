@@ -166,6 +166,18 @@ python train_on_policy.py --algorithm MAPPO_aaai_bank --constraint_task angle --
 
 `--constraint_bank_mode resume` 会恢复该槽的网络、归一化统计和优化器状态，但训练步数、随机数生成器状态不会恢复，因此不是逐比特复现的断点续训。
 
+完整 SPO 正迁移课程（base → angle → range → CBF）可直接运行：
+
+```bash
+python train_on_policy_aaai.py --algorithm SPO_aaai_bank
+```
+
+参数库会保存在本次 `SPO_aaai_bank_curriculum_*` 结果目录下的 `constraint_bank.pth`。对应 baseline 仍使用：
+
+```bash
+python train_on_policy_main.py --algorithm SPO
+```
+
 ## 结果与输出
 
 训练结果保存在 `results/<env_name>/<algorithm>_<timestamp>/` 目录下，典型结构：

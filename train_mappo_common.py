@@ -857,6 +857,18 @@ def stage_specs(method, family="MAPPO"):
     raise ValueError("Unknown curriculum method: {}".format(method))
 
 
+def constraint_bank_stage_specs(family="MAPPO"):
+    """Return the full positive-transfer curriculum for a bank experiment."""
+    if family not in POLICY_CLASSES:
+        raise ValueError("Unknown on-policy algorithm family: {}".format(family))
+    return (
+        ("base", family + "_aaai", 0, None),
+        ("angle", family + "_aaai_bank", 0, "angle"),
+        ("range", family + "_aaai_bank", 0, "range"),
+        ("cbf", family + "_aaai_bank", 3, "cbf"),
+    )
+
+
 def collect_stage_points(method, phase, result, stage_offset):
     summary_path = os.path.join(result["data_path"], "evaluation_summary.csv")
     if not os.path.exists(summary_path):
@@ -930,27 +942,50 @@ def run_on_policy_curriculum(base_args, method, argv):
         base_args.actor_output_gain = 0.01
 
     family = algorithm_family(base_args.algorithm)
+    use_constraint_bank = (
+        method == "ours" and is_constraint_bank_algorithm(base_args.algorithm))
     stage_results = []
     all_points = []
     stage_offset = 0
     aaai_base_path = None
     constraint_steps = int(base_args.constraint_train_steps)
     time_now = time.strftime('%m%d_%H%M%S')
-    run_name = (
-        family + "_curriculum"
-        if method == "baseline"
-        else family + "_aaai_curriculum")
+    if method == "baseline":
+        run_name = family + "_curriculum"
+    elif use_constraint_bank:
+        run_name = family + "_aaai_bank_curriculum"
+    else:
+        run_name = family + "_aaai_curriculum"
     output_root = "./results/{}/{}_FS-tar_{}".format(base_args.env_name, run_name, time_now)
     os.makedirs(os.path.join(output_root, "stages"), exist_ok=True)
     os.makedirs(os.path.join(output_root, "runs", method), exist_ok=True)
+    constraint_bank_path = os.path.abspath(
+        os.path.join(output_root, "constraint_bank.pth"))
 
-    for stage_index, (phase, algorithm, obstacle_num) in enumerate(
-            stage_specs(method, family=family), start=1):
+    if use_constraint_bank:
+        stages = constraint_bank_stage_specs(family)
+    else:
+        stages = tuple(
+            (phase, algorithm, obstacle_num, None)
+            for phase, algorithm, obstacle_num in stage_specs(
+                method, family=family))
+
+    for stage_index, (phase, algorithm, obstacle_num, constraint_task) in enumerate(
+            stages, start=1):
         max_steps = int(base_args.max_train_steps if phase == "base" else constraint_steps)
         load_path = None
-        if method == "ours" and phase != "base":
+        if method == "ours" and phase != "base" and not use_constraint_bank:
+            load_path = aaai_base_path
+        elif use_constraint_bank and constraint_task == "angle":
+            # The first bank slot creates the bank from the freshly trained main.
+            # Later slots reopen that bank and recover the same correction template.
             load_path = aaai_base_path
         args = make_stage_args(base_args, algorithm, max_steps, obstacle_num, load_path=load_path)
+        if use_constraint_bank and constraint_task is not None:
+            args.constraint_task = constraint_task
+            args.constraint_bank_path = constraint_bank_path
+            args.constraint_bank_mode = "train"
+            args.overwrite_constraint_slot = False
         args.curriculum_output_root = output_root
         args.curriculum_method = method
         args.curriculum_phase = phase
@@ -961,7 +996,8 @@ def run_on_policy_curriculum(base_args, method, argv):
         result = run_on_policy_training_from_args(
             args,
             argv=[],
-            require_constraint_checkpoint=(method == "ours" and phase != "base"),
+            require_constraint_checkpoint=(
+                method == "ours" and phase != "base" and not use_constraint_bank),
         )
         if method == "ours" and phase == "base":
             aaai_base_path = result["last_model_path"]
@@ -977,7 +1013,11 @@ def run_on_policy_curriculum(base_args, method, argv):
             method, phase, result, stage_offset))
         stage_offset += int(result["total_steps"])
 
-    return write_curriculum_curve(method, output_root, stage_results, all_points)
+    result_root = write_curriculum_curve(
+        method, output_root, stage_results, all_points)
+    if use_constraint_bank:
+        print("constraint bank saved to {}".format(constraint_bank_path))
+    return result_root
 
 
 run_mappo_curriculum = run_on_policy_curriculum
