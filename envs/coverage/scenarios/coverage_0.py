@@ -34,6 +34,27 @@ class Scenario(BaseScenario):
     def __init__(self, arglist=None):
         self.arglist = arglist
         self.algorithm = arglist.algorithm
+        self.constraint_task = getattr(arglist, "constraint_task", None)
+        self.constraint_max_obstacles = int(
+            getattr(arglist, "constraint_max_obstacles", 3))
+        self.is_constraint_bank = str(self.algorithm).endswith("_aaai_bank")
+        if self.is_constraint_bank:
+            if self.constraint_task not in ("angle", "range", "speed", "cbf"):
+                raise ValueError(
+                    "{}_aaai_bank requires --constraint_task to be one of "
+                    "angle, range, speed, cbf".format(str(self.algorithm).split("_")[0]))
+            # v1 persists a fixed 3 x [relative_x, relative_y, radius] CBF
+            # schema.  Accept fewer runtime obstacles by zero-padding, but do
+            # not silently discard a fourth obstacle.
+            if self.constraint_task == "cbf":
+                if self.constraint_max_obstacles != 3:
+                    raise ValueError(
+                        "constraint-bank v1 requires --constraint_max_obstacles 3; got {}"
+                        .format(self.constraint_max_obstacles))
+                if int(arglist.obstacle_num) > self.constraint_max_obstacles:
+                    raise ValueError(
+                        "constraint-bank CBF supports at most {} obstacles; got {}"
+                        .format(self.constraint_max_obstacles, arglist.obstacle_num))
 
         self.num_pois = arglist.poi_num
         self.num_obstacle = arglist.obstacle_num
@@ -191,7 +212,7 @@ class Scenario(BaseScenario):
                     rew += self.rew_collision
             
         # 联合线速度/角速度软约束惩罚
-        if is_constraint_algorithm(self.algorithm, "speed"):
+        if is_constraint_algorithm(self.algorithm, "speed", self.arglist):
             for ag in world.agents:
                 linear_limit = speed_limit(ag, world.arglist)
                 linear_speed = ag.state.p_vel[0]
@@ -242,14 +263,18 @@ class Scenario(BaseScenario):
         
         # 障碍物的观测
         info_new = []
-        if is_constraint_algorithm(self.algorithm, "cbf"):
+        if is_constraint_algorithm(self.algorithm, "cbf", self.arglist):
             for obst in world.obstacles:
                 info_new.append(obst.state.p_pos - agent.state.p_pos)
                 info_new.append([obst.size])
+            if self.is_constraint_bank:
+                for _ in range(len(world.obstacles), self.constraint_max_obstacles):
+                    info_new.append([0.0, 0.0])
+                    info_new.append([0.0])
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                                info_agents + info_pois), np.concatenate(info_new) if info_new else np.array(info_new)]
             
-        elif is_constraint_algorithm(self.algorithm, "speed"):
+        elif is_constraint_algorithm(self.algorithm, "speed", self.arglist):
             linear_limit = speed_limit(agent, world.arglist)
             linear_speed = agent.state.p_vel[0]
             angular_limit = angular_speed_limit(agent, world.arglist)
@@ -262,8 +287,8 @@ class Scenario(BaseScenario):
             ]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                               info_agents + info_pois), np.array(info_new)]
-        elif (is_constraint_algorithm(self.algorithm, "angle")
-              or is_constraint_algorithm(self.algorithm, "range")):
+        elif (is_constraint_algorithm(self.algorithm, "angle", self.arglist)
+              or is_constraint_algorithm(self.algorithm, "range", self.arglist)):
             info_new = [agent.r_cover, agent.angle_cover]
             return [np.concatenate([agent.state.p_vel] + [agent.state.p_pos] + [[agent.state.p_angle]] +
                                info_agents + info_pois), np.array(info_new)]

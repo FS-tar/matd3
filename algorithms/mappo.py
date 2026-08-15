@@ -6,15 +6,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal
 
+from algorithms.constraint_bank import (
+    CONSTRAINT_TASK_DIMS,
+    CONSTRAINT_TASKS,
+    constraint_task_one_hot,
+    copy_to_cpu,
+    validate_constraint_task,
+)
+
 
 LOG_STD_MIN = -5.0
 LOG_STD_MAX = 2.0
 EPS = 1e-6
 POLICY_VERSION = 2
 CONSTRAINT_ADAPTER_VERSION = 7
+CONSTRAINT_BANK_ADAPTER_VERSION = 8
 INITIAL_RATIO_TOLERANCE = 1e-3
 CONSTRAINT_SUFFIXES = (
-    "_cbf", "_speed", "_angle", "_range", "_speed_head", "_angle_head")
+    "_cbf", "_speed", "_angle", "_range", "_speed_head", "_angle_head", "_bank")
 
 
 def algorithm_family(algorithm):
@@ -31,6 +40,11 @@ def has_constraint_layer(algorithm):
 
 def trains_constraint_head(algorithm):
     return str(algorithm).endswith(("_speed_head", "_angle_head"))
+
+
+def is_constraint_bank_algorithm(algorithm):
+    algorithm = str(algorithm)
+    return algorithm.endswith("_aaai_bank")
 
 
 def coverage_constraint_name(algorithm):
@@ -140,6 +154,12 @@ class MAPPOActor(nn.Module):
         self.hidden_dim = args.hidden_dim
         self.max_action = args.max_action
         self.actor_output_gain = getattr(args, "actor_output_gain", 0.1)
+        self.use_bank = is_constraint_bank_algorithm(args.algorithm)
+        self.constraint_task = (
+            validate_constraint_task(getattr(args, "constraint_task", None))
+            if self.use_bank else None)
+        self.constraint_embedding_dim = int(
+            getattr(args, "constraint_embedding_dim", 64))
         self.use_split = is_aaai_algorithm(args.algorithm)
         self.use_middle = self.use_split and has_constraint_layer(args.algorithm)
         self.use_constraint_obs = has_constraint_layer(args.algorithm)
@@ -152,12 +172,30 @@ class MAPPOActor(nn.Module):
                 nn.ReLU(),
             )
             if self.use_middle:
+                if self.use_bank:
+                    self.constraint_encoder = nn.Sequential(
+                        nn.Linear(self.obs_new_dim, self.hidden_dim),
+                        nn.ReLU(),
+                        nn.Linear(self.hidden_dim, self.constraint_embedding_dim),
+                        nn.ReLU(),
+                    )
+                    constraint_input_dim = (
+                        self.constraint_embedding_dim + len(CONSTRAINT_TASKS))
+                    self.register_buffer(
+                        "constraint_task_one_hot",
+                        torch.tensor(
+                            constraint_task_one_hot(self.constraint_task),
+                            dtype=torch.float32,
+                        ),
+                    )
+                else:
+                    constraint_input_dim = self.obs_new_dim
                 # The constraint adapter predicts a signed residual around the
                 # frozen main-policy mean.  It receives the target-task inputs plus
                 # frozen main features and the bounded main action as guidance.
                 self.middle = nn.Sequential(
                     nn.Linear(
-                        self.obs_dim + self.N + self.obs_new_dim
+                        self.obs_dim + self.N + constraint_input_dim
                         + self.hidden_dim + self.action_dim,
                         self.hidden_dim,
                     ),
@@ -233,8 +271,18 @@ class MAPPOActor(nn.Module):
         main_mean = self.head(features)
         normalized_features = F.layer_norm(features, (self.hidden_dim,))
         bounded_main_action = torch.tanh(main_mean)
+        if self.use_bank:
+            embedding = self.constraint_encoder(obs_new)
+            task_one_hot = self.constraint_task_one_hot.to(
+                device=embedding.device, dtype=embedding.dtype)
+            task_one_hot = task_one_hot.unsqueeze(0).expand(
+                embedding.shape[0], -1)
+            constraint_input = torch.cat(
+                [embedding, task_one_hot], dim=-1)
+        else:
+            constraint_input = obs_new
         middle_input = torch.cat(
-            [actor_input, obs_new, normalized_features, bounded_main_action], dim=-1)
+            [actor_input, constraint_input, normalized_features, bounded_main_action], dim=-1)
         correction = self.middle(middle_input)
         return main_mean + correction, main_mean
 
@@ -298,6 +346,13 @@ class MAPPO:
         self.obs_new_dim = args.obs_new_dim_n[0]
         self.action_dim = args.action_dim_n[0]
         self.device = args.device
+        if is_constraint_bank_algorithm(args.algorithm):
+            task = validate_constraint_task(getattr(args, "constraint_task", None))
+            expected_dim = CONSTRAINT_TASK_DIMS[task]
+            if self.obs_new_dim != expected_dim:
+                raise ValueError(
+                    "{} bank input width mismatch: task {} requires {}, environment provides {}"
+                    .format(self.algorithm_name, task, expected_dim, self.obs_new_dim))
         self.actor = MAPPOActor(args).to(self.device)
         self.critic = MAPPOCritic(args).to(self.device)
         if self.actor.use_middle:
@@ -343,7 +398,13 @@ class MAPPO:
         if seed is None:
             return
         reference_args = copy.copy(args)
-        reference_args.algorithm = str(args.algorithm).replace("_aaai", "", 1)
+        if is_constraint_bank_algorithm(args.algorithm):
+            reference_args.algorithm = "{}_{}".format(
+                algorithm_family(args.algorithm),
+                validate_constraint_task(getattr(args, "constraint_task", None)),
+            )
+        else:
+            reference_args.algorithm = str(args.algorithm).replace("_aaai", "", 1)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(seed))
             MAPPOActor(reference_args)
@@ -363,6 +424,19 @@ class MAPPO:
             "obs_new_dim": int(self.obs_new_dim),
             "r_cover": None if r_cover is None else float(r_cover),
             "angle_cover": None if angle_cover is None else float(angle_cover),
+        }
+
+    def _constraint_bank_profile(self):
+        if not self.actor.use_bank:
+            return None
+        task = validate_constraint_task(getattr(self.args, "constraint_task", None))
+        return {
+            "schema": "constraint_bank_slot_v1",
+            "task": task,
+            "task_order": list(CONSTRAINT_TASKS),
+            "one_hot": constraint_task_one_hot(task).tolist(),
+            "obs_new_dim": int(self.obs_new_dim),
+            "embedding_dim": int(self.actor.constraint_embedding_dim),
         }
 
     def _saved_constraint_obs_dim(self, state):
@@ -430,11 +504,14 @@ class MAPPO:
         state = {
             "policy_version": POLICY_VERSION,
             "constraint_adapter_version": (
-                CONSTRAINT_ADAPTER_VERSION if self.actor.use_middle else None),
+                (CONSTRAINT_BANK_ADAPTER_VERSION
+                 if self.actor.use_bank else CONSTRAINT_ADAPTER_VERSION)
+                if self.actor.use_middle else None),
             "constraint_obs_dim": (
                 int(self.obs_new_dim)
                 if has_constraint_layer(self.args.algorithm) else None),
             "constraint_profile": self._coverage_constraint_profile(),
+            "constraint_bank_profile": self._constraint_bank_profile(),
             "actor": copy.deepcopy(self.actor.state_dict()),
             "critic": copy.deepcopy(self.critic.state_dict()),
             "obs_rms": self.obs_rms.state_dict(),
@@ -456,7 +533,10 @@ class MAPPO:
             )
         if self.actor.use_middle:
             adapter_version = state.get("constraint_adapter_version")
-            if adapter_version != CONSTRAINT_ADAPTER_VERSION:
+            expected_adapter_version = (
+                CONSTRAINT_BANK_ADAPTER_VERSION
+                if self.actor.use_bank else CONSTRAINT_ADAPTER_VERSION)
+            if adapter_version != expected_adapter_version:
                 raise ValueError(
                     "Unsupported {} constraint adapter version {}. Expected {}. "
                     "Checkpoints from another adapter architecture cannot be resumed as "
@@ -464,9 +544,19 @@ class MAPPO:
                     .format(
                         self.algorithm_name,
                         adapter_version,
-                        CONSTRAINT_ADAPTER_VERSION,
+                        expected_adapter_version,
                     )
                 )
+        if self.actor.use_bank:
+            saved_profile = state.get("constraint_bank_profile")
+            if saved_profile != self._constraint_bank_profile():
+                raise ValueError(
+                    "{} constraint bank slot profile mismatch: saved={} current={}"
+                    .format(
+                        self.algorithm_name,
+                        saved_profile,
+                        self._constraint_bank_profile(),
+                    ))
         self._validate_constraint_checkpoint(state)
         self.actor.load_state_dict(state["actor"])
         self.critic.load_state_dict(state["critic"])
@@ -481,6 +571,147 @@ class MAPPO:
             self.obs_new_rms.load_state_dict(state["obs_new_rms"])
         if state.get("value_rms") is not None:
             self.value_rms.load_state_dict(state["value_rms"])
+
+    def constraint_bank_base_state(self):
+        if not self.actor.use_bank:
+            raise RuntimeError("constraint_bank_base_state requires a bank policy")
+        actor_state = self.actor.state_dict()
+        base_actor = {
+            key: copy_to_cpu(value)
+            for key, value in actor_state.items()
+            if key.startswith("base.") or key.startswith("head.")
+        }
+        return {
+            "policy_version": POLICY_VERSION,
+            "actor": base_actor,
+            "main_obs_rms": copy_to_cpu(self.main_obs_rms.state_dict()),
+            "obs_dim": int(self.obs_dim),
+            "action_dim": int(self.action_dim),
+            "agents": int(self.N),
+            "hidden_dim": int(self.actor.hidden_dim),
+            "max_action": float(self.args.max_action),
+        }
+
+    def load_constraint_bank_base_state(self, state):
+        if not self.actor.use_bank:
+            raise RuntimeError("load_constraint_bank_base_state requires a bank policy")
+        if state.get("policy_version") != POLICY_VERSION:
+            raise ValueError("constraint bank frozen base policy version mismatch")
+        expected = {
+            "obs_dim": int(self.obs_dim),
+            "action_dim": int(self.action_dim),
+            "agents": int(self.N),
+            "hidden_dim": int(self.actor.hidden_dim),
+        }
+        for key, value in expected.items():
+            if int(state.get(key, -1)) != value:
+                raise ValueError(
+                    "constraint bank frozen base {} mismatch: bank={} current={}"
+                    .format(key, state.get(key), value))
+        if not np.isclose(float(state.get("max_action", np.nan)), float(self.args.max_action)):
+            raise ValueError(
+                "constraint bank frozen base max_action mismatch: bank={} current={}"
+                .format(state.get("max_action"), self.args.max_action))
+        source = state.get("actor")
+        if not isinstance(source, dict):
+            raise ValueError("constraint bank frozen base is missing actor parameters")
+        own_state = self.actor.state_dict()
+        required = {
+            key for key in own_state
+            if key.startswith("base.") or key.startswith("head.")
+        }
+        if set(source) != required:
+            raise ValueError(
+                "constraint bank frozen base actor keys mismatch: missing={} unexpected={}"
+                .format(sorted(required - set(source)), sorted(set(source) - required)))
+        mismatched = [
+            key for key in required if source[key].shape != own_state[key].shape
+        ]
+        if mismatched:
+            raise ValueError(
+                "constraint bank frozen base actor shapes mismatch: {}".format(
+                    ", ".join(sorted(mismatched))))
+        self.actor.load_state_dict(source, strict=False)
+        main_obs_rms = state.get("main_obs_rms")
+        if not isinstance(main_obs_rms, dict):
+            raise ValueError("constraint bank frozen base is missing main_obs_rms")
+        self.main_obs_rms.load_state_dict(main_obs_rms)
+
+    def load_constraint_bank_template(self, bank):
+        if not self.actor.use_bank:
+            raise RuntimeError("load_constraint_bank_template requires a bank policy")
+        self.load_constraint_bank_base_state(bank["base"])
+        self.actor.middle.load_state_dict(bank["correction_init_state"])
+        with torch.no_grad():
+            self.actor.log_std.zero_()
+
+    def constraint_bank_slot_state(self):
+        if not self.actor.use_bank:
+            raise RuntimeError("constraint_bank_slot_state requires a bank policy")
+        task = validate_constraint_task(getattr(self.args, "constraint_task", None))
+        return {
+            "profile": copy.deepcopy(self._constraint_bank_profile()),
+            "task": task,
+            "encoder": copy_to_cpu(self.actor.constraint_encoder.state_dict()),
+            "correction": copy_to_cpu(self.actor.middle.state_dict()),
+            "log_std": copy_to_cpu(self.actor.log_std),
+            "critic": copy_to_cpu(self.critic.state_dict()),
+            "obs_rms": copy_to_cpu(self.obs_rms.state_dict()),
+            "obs_new_rms": copy_to_cpu(self.obs_new_rms.state_dict()),
+            "value_rms": copy_to_cpu(self.value_rms.state_dict()),
+            "actor_optimizer": copy_to_cpu(self.actor_optimizer.state_dict()),
+            "critic_optimizer": copy_to_cpu(self.critic_optimizer.state_dict()),
+        }
+
+    def load_constraint_bank_slot_state(self, state, load_optimizers=False):
+        if not self.actor.use_bank:
+            raise RuntimeError("load_constraint_bank_slot_state requires a bank policy")
+        if not isinstance(state, dict):
+            raise ValueError("constraint bank slot must be a dictionary")
+        required = {
+            "profile", "task", "encoder", "correction", "log_std", "critic",
+            "obs_rms", "obs_new_rms", "value_rms",
+        }
+        if load_optimizers:
+            required.update(("actor_optimizer", "critic_optimizer"))
+        missing = sorted(required - set(state))
+        if missing:
+            raise ValueError(
+                "constraint bank slot is missing fields: {}".format(
+                    ", ".join(missing)))
+        if state.get("profile") != self._constraint_bank_profile():
+            raise ValueError(
+                "constraint bank slot profile mismatch: saved={} current={}".format(
+                    state.get("profile"), self._constraint_bank_profile()))
+        if not isinstance(state["log_std"], torch.Tensor):
+            raise ValueError("constraint bank slot log_std must be a tensor")
+        try:
+            self.actor.constraint_encoder.load_state_dict(state["encoder"])
+            self.actor.middle.load_state_dict(state["correction"])
+            with torch.no_grad():
+                self.actor.log_std.copy_(
+                    state["log_std"].to(self.actor.log_std.device))
+            self.critic.load_state_dict(state["critic"])
+            self.obs_rms.load_state_dict(state["obs_rms"])
+            self.obs_new_rms.load_state_dict(state["obs_new_rms"])
+            self.value_rms.load_state_dict(state["value_rms"])
+            if load_optimizers:
+                self.actor_optimizer.load_state_dict(state["actor_optimizer"])
+                self.critic_optimizer.load_state_dict(state["critic_optimizer"])
+        except (KeyError, RuntimeError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "constraint bank slot tensor/state mismatch: {}".format(exc)) from exc
+
+    def activate_constraint_bank_slot(self, bank, load_optimizers=False):
+        if not self.actor.use_bank:
+            raise RuntimeError("activate_constraint_bank_slot requires a bank policy")
+        task = validate_constraint_task(getattr(self.args, "constraint_task", None))
+        slots = bank.get("slots", {})
+        if task not in slots:
+            raise KeyError("constraint bank has no trained slot for {!r}".format(task))
+        self.load_constraint_bank_base_state(bank["base"])
+        self.load_constraint_bank_slot_state(
+            slots[task], load_optimizers=load_optimizers)
 
     def save_model(self, save_path):
         torch.save(self.state_dict(), save_path + "/" + self.checkpoint_filename)

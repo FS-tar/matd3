@@ -16,6 +16,7 @@ ALGORITHMS = (
     "MAPPO_aaai_range",
     "MAPPO_aaai_speed_head",
     "MAPPO_aaai_angle_head",
+    "MAPPO_aaai_bank",
     "SPO",
     "SPO_cbf",
     "SPO_speed",
@@ -28,6 +29,7 @@ ALGORITHMS = (
     "SPO_aaai_range",
     "SPO_aaai_speed_head",
     "SPO_aaai_angle_head",
+    "SPO_aaai_bank",
 )
 
 

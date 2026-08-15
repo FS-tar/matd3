@@ -15,6 +15,7 @@ if __name__ == '__main__':
             "MAPPO_aaai_range",
             "MAPPO_aaai_speed_head",
             "MAPPO_aaai_angle_head",
+            "MAPPO_aaai_bank",
         ),
         require_constraint_checkpoint=True,
         curriculum_method="ours",

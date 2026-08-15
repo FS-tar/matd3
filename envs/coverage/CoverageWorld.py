@@ -11,8 +11,17 @@ from envs.coverage.core import World
 SPEED_CONSTRAINT_RATIO = 0.3
 
 
-def is_constraint_algorithm(algorithm, constraint):
+def is_constraint_algorithm(algorithm, constraint, arglist=None):
+    """Return whether the active environment constraint matches ``constraint``.
+
+    Legacy experiments encode the task in the algorithm suffix.  Constraint-bank
+    experiments deliberately use one common algorithm name, so their explicit
+    ``constraint_task`` is the source of truth instead.  The optional namespace
+    keeps the old two-argument helper API intact for older callers and tests.
+    """
     algorithm = str(algorithm)
+    if algorithm.endswith("_aaai_bank"):
+        return str(getattr(arglist, "constraint_task", "")).lower() == str(constraint)
     return algorithm.endswith("_{}".format(constraint)) or algorithm.endswith("_{}_head".format(constraint))
 
 
@@ -107,7 +116,7 @@ class CoverageWorld(World):
                     break
         
         # 检查联合线速度/角速度约束
-        if is_constraint_algorithm(self.arglist.algorithm, "speed"):
+        if is_constraint_algorithm(self.arglist.algorithm, "speed", self.arglist):
             for i, ag in enumerate(self.agents):
                 if self.collision or self.out_speed:
                     break

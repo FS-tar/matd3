@@ -133,6 +133,39 @@ python train_main_aaai.py --algorithm MATD3_cbf --env_name coverage --scenario_n
 - `--noise_std_init` 噪声标准差初始值
 - `--gamma` 折扣因子
 
+### 4. One-hot 约束参数库
+
+`MAPPO_aaai_bank` 和 `SPO_aaai_bank` 使用一个公共冻结基础策略，并为每种约束保存独立的 embedding、correction 和训练状态。任务与 one-hot 的固定映射为：
+
+```text
+[1, 0, 0, 0] -> angle
+[0, 1, 0, 0] -> range
+[0, 0, 1, 0] -> speed
+[0, 0, 0, 1] -> cbf
+```
+
+首次训练会从已有无约束主策略创建参数库：
+
+```bash
+python train_on_policy.py --algorithm MAPPO_aaai_bank --constraint_task angle --constraint_bank_path constraint_bank.pth --load_old_model true --load_path <main_checkpoint_dir>
+```
+
+后续约束从参数库保存的同一份 correction 初始参数开始训练，不继承前一个约束：
+
+```bash
+python train_on_policy.py --algorithm MAPPO_aaai_bank --constraint_task speed --constraint_bank_path constraint_bank.pth
+```
+
+评估已有槽位时使用：
+
+```bash
+python train_on_policy.py --algorithm MAPPO_aaai_bank --constraint_task angle --constraint_bank_path constraint_bank.pth --constraint_bank_mode eval
+```
+
+默认禁止覆盖已有槽；只有明确传入 `--overwrite_constraint_slot true` 才会重新训练并替换该槽。当前版本只接受恰好一个位置为 1 的 one-hot，并只允许在 episode 边界切换任务。
+
+`--constraint_bank_mode resume` 会恢复该槽的网络、归一化统计和优化器状态，但训练步数、随机数生成器状态不会恢复，因此不是逐比特复现的断点续训。
+
 ## 结果与输出
 
 训练结果保存在 `results/<env_name>/<algorithm>_<timestamp>/` 目录下，典型结构：

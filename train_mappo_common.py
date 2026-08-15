@@ -12,7 +12,15 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from algorithms.mappo import MAPPO, algorithm_family
+from algorithms.constraint_bank import (
+    load_constraint_bank,
+    new_constraint_bank,
+    save_constraint_bank_atomic,
+    task_from_one_hot,
+    validate_constraint_bank,
+    validate_constraint_task,
+)
+from algorithms.mappo import MAPPO, algorithm_family, is_constraint_bank_algorithm
 from algorithms.spo import SPO
 from configs import get_config, str2bool
 from envs.coverage.CoverageWorld import angular_speed_limit, speed_limit
@@ -36,6 +44,41 @@ def checkpoint_filename_for_algorithm(algorithm):
 
 def make_policy(args):
     return policy_class_for_algorithm(args.algorithm)(args)
+
+
+def load_constraint_bank_policy_from_one_hot(args, one_hot):
+    """Build one active bank policy selected at an episode boundary."""
+    active_args = copy.deepcopy(args)
+    active_args.constraint_task = task_from_one_hot(one_hot)
+    active_args.constraint_bank_mode = "eval"
+    if not isinstance(active_args.device, torch.device):
+        active_args.device = torch.device(active_args.device)
+    apply_algorithm_defaults(active_args, [])
+    env = make_env(active_args)
+    try:
+        active_args.N = active_args.agent_num
+        active_args.obs_dim_n = [
+            env.observation_space[index].shape[0]
+            for index in range(active_args.N)]
+        active_args.obs_new_dim_n = [
+            env.observation_new_space[index].shape[0]
+            for index in range(active_args.N)]
+        active_args.action_dim_n = [
+            (int(env.action_space[index].shape[0])
+             if hasattr(env.action_space[index], "shape")
+             and env.action_space[index].shape
+             else int(env.action_space[index].n))
+            for index in range(active_args.N)]
+    finally:
+        env.close()
+    policy = make_policy(active_args)
+    bank = load_constraint_bank(
+        active_args.constraint_bank_path, device=active_args.device)
+    validate_constraint_bank(
+        bank, algorithm_family(active_args.algorithm),
+        active_args.constraint_embedding_dim)
+    policy.activate_constraint_bank_slot(bank)
+    return policy
 
 
 def set_torch_threads(num_threads):
@@ -80,7 +123,7 @@ def is_aaai_constraint_algorithm(algorithm):
     algorithm = str(algorithm)
     family = algorithm_family(algorithm)
     return algorithm.startswith(family + "_aaai_") and algorithm.endswith((
-        "_cbf", "_speed", "_angle", "_range", "_speed_head", "_angle_head"))
+        "_cbf", "_speed", "_angle", "_range", "_speed_head", "_angle_head", "_bank"))
 
 
 def is_angle_algorithm(algorithm):
@@ -275,7 +318,11 @@ class MAPPOTrainer:
 
         self.policy = make_policy(self.args)
         self.algorithm_family = algorithm_family(self.args.algorithm)
-        if is_aaai_constraint_algorithm(self.args.algorithm):
+        self.constraint_bank = None
+        self.constraint_bank_path = None
+        if is_constraint_bank_algorithm(self.args.algorithm):
+            self._configure_constraint_bank()
+        elif is_aaai_constraint_algorithm(self.args.algorithm):
             self.policy.load_aaai_backbone(self.args.load_path)
             print(
                 "load {}_aaai base/head guidance; ".format(self.algorithm_family) +
@@ -298,6 +345,56 @@ class MAPPOTrainer:
         self.conns = []
         self.ctx = mp.get_context("spawn")
 
+    def _configure_constraint_bank(self):
+        task = validate_constraint_task(getattr(self.args, "constraint_task", None))
+        mode = str(getattr(self.args, "constraint_bank_mode", "train"))
+        if mode not in ("train", "eval", "resume"):
+            raise ValueError("unsupported constraint_bank_mode {!r}".format(mode))
+        bank_path = getattr(self.args, "constraint_bank_path", None)
+        if not bank_path:
+            raise ValueError("bank algorithms require --constraint_bank_path")
+        self.constraint_bank_path = os.path.abspath(bank_path)
+        embedding_dim = int(getattr(self.args, "constraint_embedding_dim", 64))
+        if embedding_dim <= 0:
+            raise ValueError("constraint_embedding_dim must be greater than zero")
+
+        if os.path.isfile(self.constraint_bank_path):
+            bank = load_constraint_bank(
+                self.constraint_bank_path, device=self.args.device)
+            validate_constraint_bank(bank, self.algorithm_family, embedding_dim)
+            if mode == "train":
+                if task in bank["slots"] and not bool(
+                        getattr(self.args, "overwrite_constraint_slot", False)):
+                    raise ValueError(
+                        "constraint bank slot {!r} already exists; pass "
+                        "--overwrite_constraint_slot true to retrain it".format(task))
+                self.policy.load_constraint_bank_template(bank)
+            else:
+                self.policy.activate_constraint_bank_slot(
+                    bank, load_optimizers=(mode == "resume"))
+        else:
+            if mode != "train":
+                raise FileNotFoundError(
+                    "constraint_bank_mode {} requires an existing bank: {}".format(
+                        mode, self.constraint_bank_path))
+            if not self.args.load_old_model or not self.args.load_path:
+                raise ValueError(
+                    "creating a constraint bank requires --load_old_model true and "
+                    "--load_path <{}_aaai main checkpoint directory>".format(
+                        self.algorithm_family.lower()))
+            self.policy.load_aaai_backbone(self.args.load_path)
+            bank = new_constraint_bank(
+                self.policy, self.algorithm_family, embedding_dim)
+            save_constraint_bank_atomic(bank, self.constraint_bank_path)
+        self.constraint_bank = bank
+        print(
+            "Constraint bank mode={} task={} one_hot={} path={}".format(
+                mode,
+                task,
+                self.policy._constraint_bank_profile()["one_hot"],
+                self.constraint_bank_path,
+            ))
+
     @staticmethod
     def _action_dim(action_space):
         if hasattr(action_space, "shape") and action_space.shape:
@@ -307,6 +404,18 @@ class MAPPOTrainer:
     def run(self):
         self.create_dir()
         set_torch_threads(self.args.torch_threads)
+        if (self.constraint_bank is not None
+                and str(getattr(self.args, "constraint_bank_mode", "train")) == "eval"):
+            try:
+                self.evaluate_policy()
+                self.save_record_data()
+            finally:
+                if self.writer is not None:
+                    self.writer.flush()
+                    self.writer.close()
+                self.env.close()
+                self.env_evaluate.close()
+            return self.run_result()
         save_final_checkpoint = False
         try:
             self.start_workers()
@@ -595,6 +704,13 @@ class MAPPOTrainer:
         save_path = os.path.join(self.model_path, "steps_{:07d}_{}".format(self.total_steps, time_now))
         os.makedirs(save_path, exist_ok=True)
         self.policy.save_model(save_path)
+        if self.constraint_bank is not None:
+            task = validate_constraint_task(
+                getattr(self.args, "constraint_task", None))
+            self.constraint_bank["slots"][task] = (
+                self.policy.constraint_bank_slot_state())
+            save_constraint_bank_atomic(
+                self.constraint_bank, self.constraint_bank_path)
         self.last_model_path = save_path
         print('=time:{} steps:{} episode:{} save'.format(time_now, self.total_steps, self.total_episodes))
         return save_path
@@ -660,23 +776,30 @@ def has_cli_arg(argv, name):
 
 
 def apply_algorithm_defaults(args, argv):
-    if is_angle_algorithm(args.algorithm):
+    bank_task = (
+        validate_constraint_task(getattr(args, "constraint_task", None))
+        if is_constraint_bank_algorithm(args.algorithm) else None)
+    if is_angle_algorithm(args.algorithm) or bank_task == "angle":
         if not has_cli_arg(argv, "--angle_cover"):
             args.angle_cover = 60
         if not has_cli_arg(argv, "--r_cover"):
             args.r_cover = 0.30
-    elif is_range_algorithm(args.algorithm):
+    elif is_range_algorithm(args.algorithm) or bank_task == "range":
         if not has_cli_arg(argv, "--angle_cover"):
             args.angle_cover = 120
         if not has_cli_arg(argv, "--r_cover"):
             args.r_cover = 0.25
+    if bank_task is not None and not has_cli_arg(argv, "--obstacle_num"):
+        args.obstacle_num = 3 if bank_task == "cbf" else 0
 
 
 def run_on_policy_training_from_args(
         args, argv=None, require_constraint_checkpoint=False):
     argv = [] if argv is None else argv
     apply_algorithm_defaults(args, argv)
-    if require_constraint_checkpoint and is_aaai_constraint_algorithm(args.algorithm):
+    if (require_constraint_checkpoint
+            and is_aaai_constraint_algorithm(args.algorithm)
+            and not is_constraint_bank_algorithm(args.algorithm)):
         if not args.load_old_model or not args.load_path:
             raise ValueError(
                 "{} requires --load_old_model true and --load_path <{}_aaai model dir>"

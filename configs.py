@@ -129,6 +129,29 @@ def _get_reward_config(parser: argparse.ArgumentParser):
 def _get_algorithm_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("algorithm parameters")
     group.add_argument("--algorithm", type=str, default="MATD3_aaai", help="MATD3_angle、MATD3_speed、MATD3_cbf、MATD3_aaai or MADDPG or MATD3")
+    # Constraint-bank v1 is task-aware: exactly one of these predeclared task
+    # identifiers must be supplied whenever *_aaai_bank is selected.  Keep the
+    # default as None so a missing task cannot silently become angle.
+    group.add_argument(
+        "--constraint_task", type=str, choices=("angle", "range", "speed", "cbf"),
+        default=None,
+        help="known active constraint task for MAPPO_aaai_bank/SPO_aaai_bank")
+    group.add_argument(
+        "--constraint_bank_path", type=str, default=None,
+        help="path to the self-contained constraint-bank checkpoint")
+    group.add_argument(
+        "--constraint_embedding_dim", type=int, default=64,
+        help="fixed embedding width used by every constraint-bank slot")
+    group.add_argument(
+        "--constraint_max_obstacles", type=int, default=3,
+        help="fixed obstacle slots for the v1 CBF constraint-bank encoder")
+    group.add_argument(
+        "--overwrite_constraint_slot", type=str2bool, default=False,
+        help="allow replacing an existing constraint-bank task slot")
+    group.add_argument(
+        "--constraint_bank_mode", type=str, choices=("train", "eval", "resume"),
+        default="train",
+        help="create a fresh task slot, evaluate an existing slot, or resume it")
     group.add_argument("--device", default=device, help="torch device")
     group.add_argument("--max_action", type=float, default=1.0, help="Max action")
     group.add_argument("--buffer_size", type=int, default=int(1e6), help="The capacity of the replay buffer")

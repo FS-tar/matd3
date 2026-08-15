@@ -14,6 +14,7 @@ from train_mappo_common import (  # noqa: F401
     get_on_policy_config,
     has_cli_arg,
     is_aaai_constraint_algorithm,
+    load_constraint_bank_policy_from_one_hot,
     make_policy,
     make_stage_args,
     policy_class_for_algorithm,
